@@ -1,0 +1,11 @@
+/build/
+/build-*/
+/.vscode/
+*.user
+*.db
+*.sqlite
+*.sqlite3
+*.log
+*.tmp
+*.part
+.env
