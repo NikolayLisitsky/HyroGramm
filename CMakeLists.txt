@@ -11,6 +11,7 @@ option(HYROGRAMM_BUILD_TESTS "Build crypto smoke tests" ON)
 add_library(HyroCrypto STATIC
     crypto/src/Byte.cpp
     crypto/src/Camellia.cpp
+    crypto/src/RC6.cpp
     crypto/src/SymmetricContext.cpp
 )
 target_include_directories(HyroCrypto PUBLIC crypto/include)
@@ -29,6 +30,13 @@ if(HYROGRAMM_BUILD_TESTS)
 
         add_executable(hyro_camellia_demo tools/camellia_demo.cpp)
         target_link_libraries(hyro_camellia_demo PRIVATE HyroCrypto)
+
+        add_executable(hyro_rc6_tests tests/rc6_tests.cpp)
+        target_link_libraries(hyro_rc6_tests PRIVATE HyroCrypto)
+        add_test(NAME HyroRC6Test COMMAND hyro_rc6_tests)
+
+        add_executable(hyro_rc6_demo tools/rc6_demo.cpp)
+        target_link_libraries(hyro_rc6_demo PRIVATE HyroCrypto)
     endif()
 endif()
 

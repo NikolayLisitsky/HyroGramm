@@ -1,15 +1,16 @@
-# HyroGramm — этап 2: Camellia
+# HyroGramm — этап 3: Camellia + RC6
 
 Курсовой проект по основам криптографии, оценка «отлично», вариант №6: **Camellia + RC6**.
 
-**Состояние:** Camellia реализована и протестирована (128/192/256 бит); RC6, Diffie–Hellman, RabbitMQ и полноценный мессенджер пока не реализованы. Клиент/сервер пока выполняют только проверку `/health`.
+**Состояние:** Camellia и RC6 реализованы и протестированы (ключи 128/192/256 бит); Diffie–Hellman, PostgreSQL, RabbitMQ и полноценный мессенджер пока не реализованы. Клиент/сервер пока выполняют только проверку `/health`.
 
 ## Что находится внутри
 
-- `crypto/`: перенесённые `Byte` и `SymmetricContext` (7 режимов + 4 набивки), плюс **собственная Camellia** (`Camellia.h`, `Camellia.cpp`). Старые режимы/набивки потребуют аудита.
+- `crypto/`: перенесённые `Byte` и `SymmetricContext` (7 режимов + 4 набивки), плюс **собственные Camellia и RC6** (`Camellia.*`, `RC6.*`). Старые режимы/набивки потребуют аудита.
 - `tests/crypto_smoke.cpp`: базовая проверка режимов с тестовой XOR-заглушкой.
 - `tests/camellia_tests.cpp`: проверка Camellia (RFC 3713, OpenSSL-векторы, случайные блоки, интеграция с режимами).
-- `tools/camellia_demo.cpp`: вывод результатов известных тестовых векторов.
+- `tests/rc6_tests.cpp`: 6 официальных векторов RC6, 3000 проверок и интеграция с режимами.
+- `tools/camellia_demo.cpp`, `tools/rc6_demo.cpp`: демонстрации Camellia и RC6.
 - `server/main.cpp`: минимальный Qt HTTP-сервер с `GET /health` на `127.0.0.1:8080`.
 - `client/main.cpp`: минимальный интерфейс Qt Widgets с кнопкой проверки `/health`.
 - `docs/`: архитектура, спецификация API, матрица требований и риски безопасности.
@@ -52,7 +53,7 @@ cmake --build build --parallel
 - ISO 10126 в источнике использует `mt19937`; требуется криптостойкий источник случайности.
 - В `std::async` есть захват `this`; для отмены/прогресса и управления временем жизни нужна переработка.
 
-Подробнее: `docs/01_architecture.md`, `docs/02_requirements.md`, `docs/03_api.md`, `docs/04_security.md`, `docs/05_camellia.md`.
+Подробнее: `docs/01_architecture.md`, `docs/02_requirements.md`, `docs/03_api.md`, `docs/04_security.md`, `docs/05_camellia.md`, `docs/06_rc6.md`.
 
 ## Camellia: запуск тестов и демонстрации
 
@@ -63,3 +64,13 @@ ctest --test-dir build --output-on-failure
 ```
 
 Примечание: блоковая Camellia полностью реализована, но клиент и сервер ещё не подключены к ней; пока они проверяют только `/health`. Серверная СУБД по выбранной архитектуре — **PostgreSQL 18**, локальная клиентская — **SQLite**.
+
+## RC6: тесты и демонстрация
+
+```powershell
+ctest --test-dir build --output-on-failure
+.\build\hyro_rc6_tests.exe
+.\build\hyro_rc6_demo.exe
+```
+
+В `docs/06_rc6.md` приведено описание алгоритма для подготовки к защите.
