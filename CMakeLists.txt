@@ -12,10 +12,24 @@ add_library(HyroCrypto STATIC
     crypto/src/Byte.cpp
     crypto/src/Camellia.cpp
     crypto/src/RC6.cpp
+    crypto/src/KeyDerivation.cpp
+    crypto/src/DiffieHellman.cpp
     crypto/src/SymmetricContext.cpp
 )
 target_include_directories(HyroCrypto PUBLIC crypto/include)
 target_compile_features(HyroCrypto PUBLIC cxx_std_20)
+
+# Boost.Multiprecision is header-only and used for integer arithmetic only.
+# Install on MSYS2 UCRT64: pacman -S --needed mingw-w64-ucrt-x86_64-boost
+include(CheckIncludeFileCXX)
+check_include_file_cxx("boost/multiprecision/cpp_int.hpp" HYRO_HAS_BOOST_CPP_INT)
+if(NOT HYRO_HAS_BOOST_CPP_INT)
+    message(FATAL_ERROR "Boost.Multiprecision headers are required for Diffie-Hellman. On MSYS2 UCRT64 install mingw-w64-ucrt-x86_64-boost")
+endif()
+
+if(WIN32)
+    target_link_libraries(HyroCrypto PRIVATE bcrypt)
+endif()
 
 if(HYROGRAMM_BUILD_TESTS)
     include(CTest)
@@ -37,6 +51,13 @@ if(HYROGRAMM_BUILD_TESTS)
 
         add_executable(hyro_rc6_demo tools/rc6_demo.cpp)
         target_link_libraries(hyro_rc6_demo PRIVATE HyroCrypto)
+
+        add_executable(hyro_diffie_hellman_tests tests/diffie_hellman_tests.cpp)
+        target_link_libraries(hyro_diffie_hellman_tests PRIVATE HyroCrypto)
+        add_test(NAME HyroDiffieHellmanTest COMMAND hyro_diffie_hellman_tests)
+
+        add_executable(hyro_diffie_hellman_demo tools/diffie_hellman_demo.cpp)
+        target_link_libraries(hyro_diffie_hellman_demo PRIVATE HyroCrypto)
     endif()
 endif()
 

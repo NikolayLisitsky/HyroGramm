@@ -1,23 +1,25 @@
-# HyroGramm — этап 3: Camellia + RC6
+# HyroGramm — этап 4: Camellia + RC6 + Диффи — Хеллман
 
 Курсовой проект по основам криптографии, оценка «отлично», вариант №6: **Camellia + RC6**.
 
-**Состояние:** Camellia и RC6 реализованы и протестированы (ключи 128/192/256 бит); Diffie–Hellman, PostgreSQL, RabbitMQ и полноценный мессенджер пока не реализованы. Клиент/сервер пока выполняют только проверку `/health`.
+**Состояние:** Camellia и RC6 протестированы (ключи 128/192/256 бит). Реализован локальный модуль Диффи — Хеллмана с HKDF-SHA256. PostgreSQL, RabbitMQ, сетевой обмен ключами и полноценный мессенджер ещё не реализованы; клиент и сервер пока выполняют только `/health`.
 
 ## Что находится внутри
 
 - `crypto/`: перенесённые `Byte` и `SymmetricContext` (7 режимов + 4 набивки), плюс **собственные Camellia и RC6** (`Camellia.*`, `RC6.*`). Старые режимы/набивки потребуют аудита.
+- `crypto/`: `DiffieHellman.*` (ffdhe3072, RFC 7919) и `KeyDerivation.*` (SHA-256/HMAC/HKDF-SHA256).
 - `tests/crypto_smoke.cpp`: базовая проверка режимов с тестовой XOR-заглушкой.
 - `tests/camellia_tests.cpp`: проверка Camellia (RFC 3713, OpenSSL-векторы, случайные блоки, интеграция с режимами).
+- `tests/diffie_hellman_tests.cpp`: RFC 5869, независимые векторы ffdhe3072, обмен сеансовыми ключами и негативные тесты.
 - `tests/rc6_tests.cpp`: 6 официальных векторов RC6, 3000 проверок и интеграция с режимами.
-- `tools/camellia_demo.cpp`, `tools/rc6_demo.cpp`: демонстрации Camellia и RC6.
+- `tools/camellia_demo.cpp`, `tools/rc6_demo.cpp`, `tools/diffie_hellman_demo.cpp`: демонстрации Camellia и RC6.
 - `server/main.cpp`: минимальный Qt HTTP-сервер с `GET /health` на `127.0.0.1:8080`.
 - `client/main.cpp`: минимальный интерфейс Qt Widgets с кнопкой проверки `/health`.
 - `docs/`: архитектура, спецификация API, матрица требований и риски безопасности.
 
 ## Собрать и проверить криптографическую основу (Qt необязателен)
 
-Windows PowerShell (нужны CMake и GCC MinGW):
+Windows PowerShell (нужны CMake, GCC MinGW и заголовки Boost.Multiprecision; установите в MSYS2 UCRT64 командой `pacman -S --needed mingw-w64-ucrt-x86_64-boost`):
 
 ```powershell
 cmake -S . -B build -G "MinGW Makefiles" -DHYROGRAMM_BUILD_APPS=OFF
@@ -74,3 +76,15 @@ ctest --test-dir build --output-on-failure
 ```
 
 В `docs/06_rc6.md` приведено описание алгоритма для подготовки к защите.
+
+## Диффи — Хеллман: тесты и демонстрация
+
+```powershell
+ctest --test-dir build --output-on-failure
+.\build\hyro_diffie_hellman_tests.exe
+.\build\hyro_diffie_hellman_demo.exe
+```
+
+В случае отсутствия заголовков Boost в UCRT64 CMake выдаст инструкцию установки.
+В демонстрации проверяется совпадение сеансового ключа и работа Camellia/RC6;
+секретные значения специально не печатаются. Подробности: `docs/07_diffie_hellman.md`.
