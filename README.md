@@ -1,8 +1,8 @@
-# HyroGramm — этап 4: Camellia + RC6 + Диффи — Хеллман
+# HyroGramm — этап 5: PostgreSQL и авторизация
 
 Курсовой проект по основам криптографии, оценка «отлично», вариант №6: **Camellia + RC6**.
 
-**Состояние:** Camellia и RC6 протестированы (ключи 128/192/256 бит). Реализован локальный модуль Диффи — Хеллмана с HKDF-SHA256. PostgreSQL, RabbitMQ, сетевой обмен ключами и полноценный мессенджер ещё не реализованы; клиент и сервер пока выполняют только `/health`.
+**Состояние:** Camellia и RC6 протестированы (ключи 128/192/256 бит). Реализован локальный модуль Диффи — Хеллмана с HKDF-SHA256. Сервер теперь реализует регистрацию, вход и сессии через PostgreSQL. RabbitMQ, сетевой обмен ключами, контакты и полноценный мессенджер ещё не реализованы.
 
 ## Что находится внутри
 
@@ -13,7 +13,7 @@
 - `tests/diffie_hellman_tests.cpp`: RFC 5869, независимые векторы ffdhe3072, обмен сеансовыми ключами и негативные тесты.
 - `tests/rc6_tests.cpp`: 6 официальных векторов RC6, 3000 проверок и интеграция с режимами.
 - `tools/camellia_demo.cpp`, `tools/rc6_demo.cpp`, `tools/diffie_hellman_demo.cpp`: демонстрации Camellia и RC6.
-- `server/main.cpp`: минимальный Qt HTTP-сервер с `GET /health` на `127.0.0.1:8080`.
+- `server/main.cpp`: Qt HTTP-сервер с `GET /health` и API регистрации/входа на `127.0.0.1:8080`.
 - `client/main.cpp`: минимальный интерфейс Qt Widgets с кнопкой проверки `/health`.
 - `docs/`: архитектура, спецификация API, матрица требований и риски безопасности.
 
@@ -65,7 +65,7 @@ ctest --test-dir build --output-on-failure
 .\build\hyro_camellia_demo.exe
 ```
 
-Примечание: блоковая Camellia полностью реализована, но клиент и сервер ещё не подключены к ней; пока они проверяют только `/health`. Серверная СУБД по выбранной архитектуре — **PostgreSQL 18**, локальная клиентская — **SQLite**.
+Примечание: Camellia и RC6 пока не интегрированы с сетевыми сообщениями; клиент всё ещё проверяет `/health`. Серверная СУБД — **PostgreSQL 18**, локальная клиентская — **SQLite** (будет добавлена позже).
 
 ## RC6: тесты и демонстрация
 
@@ -106,3 +106,17 @@ ctest --test-dir build --output-on-failure
 Ожидается 5/5 CTest; демонстрация проверяет сохранение нулевых байтов в конце данных
 и отклонение модифицированного шифротекста для Camellia и RC6. Подробности
 протокола и ограничения безопасности — `docs/08_secure_messages.md`.
+
+## Stage 5 — PostgreSQL authentication (new)
+
+HyroGrammServer now supports registration and login backed by PostgreSQL 18,
+with **Argon2id** password hashes and short-lived bearer tokens whose hashes
+are stored in the database. The existing cryptography and GUI `/health`
+button remain intact. For this stage, the server requires a working PostgreSQL
+connection and libsodium; it will refuse to start without them.
+
+**Setup and smoke-test instructions:** `docs/09_postgresql_auth.md`.
+
+**Important:** the authentication HTTP API listens on localhost and is not
+ready for exposure to the internet. Contact management, chat rooms and
+RabbitMQ are not implemented in this stage.

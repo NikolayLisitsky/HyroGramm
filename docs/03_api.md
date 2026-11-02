@@ -56,3 +56,15 @@
 - Передача файлов сохраняет исходную длину (важно для Zeros Padding).
 - При отмене удаляются частичные временные файлы; подтверждённые в RabbitMQ фрагменты больше не хранятся на сервере.
 - Неподтверждённые фрагменты имеют настраиваемый срок хранения. Нельзя обещать удаление до RabbitMQ ack, иначе нарушается надёжность.
+
+## Implemented in stage 5 — PostgreSQL authentication
+
+The server now implements:
+- `POST /api/auth/register` (`login`, `password` JSON) → `201` or `409`;
+- `POST /api/auth/login` → bearer token (24-hour expiry) or `401`;
+- `GET /api/auth/me` with bearer authorization → user summary;
+- `POST /api/auth/logout` with bearer authorization → revokes token.
+
+See `docs/09_postgresql_auth.md` for exact commands. These routes are
+implemented for localhost-only development. Earlier API plans in this file
+are proposals until explicitly marked implemented.

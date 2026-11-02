@@ -71,16 +71,32 @@ if(HYROGRAMM_BUILD_TESTS)
 endif()
 
 if(HYROGRAMM_BUILD_APPS)
-    find_package(Qt6 6.4 QUIET COMPONENTS Core Network Widgets HttpServer WebSockets Sql)
+    find_package(Qt6 6.8 QUIET COMPONENTS Core Network Widgets HttpServer WebSockets Sql)
     if(Qt6_FOUND AND TARGET Qt6::HttpServer AND TARGET Qt6::Widgets)
-        add_executable(HyroGrammServer server/main.cpp)
+        # Only the server/auth layer uses libsodium (Argon2id for password storage).
+        find_path(SODIUM_INCLUDE_DIR NAMES sodium.h REQUIRED)
+        find_library(SODIUM_LIBRARY NAMES sodium libsodium REQUIRED)
+        add_executable(HyroGrammServer
+            server/main.cpp
+            server/src/AuthSecurity.cpp
+            server/src/AuthStore.cpp)
+        target_include_directories(HyroGrammServer PRIVATE server/include ${SODIUM_INCLUDE_DIR})
         target_link_libraries(HyroGrammServer PRIVATE
-            Qt6::Core Qt6::Network Qt6::HttpServer)
+            Qt6::Core Qt6::Network Qt6::HttpServer Qt6::Sql ${SODIUM_LIBRARY})
+        configure_file(server/sql/001_auth.sql "${CMAKE_CURRENT_BINARY_DIR}/001_auth.sql" COPYONLY)
+        if(HYROGRAMM_BUILD_TESTS AND BUILD_TESTING)
+            add_executable(hyro_auth_security_tests
+                server/tests/auth_security_tests.cpp
+                server/src/AuthSecurity.cpp)
+            target_include_directories(hyro_auth_security_tests PRIVATE server/include ${SODIUM_INCLUDE_DIR})
+            target_link_libraries(hyro_auth_security_tests PRIVATE Qt6::Core ${SODIUM_LIBRARY})
+            add_test(NAME HyroAuthSecurityTest COMMAND hyro_auth_security_tests)
+        endif()
 
         add_executable(HyroGrammClient WIN32 client/main.cpp)
         target_link_libraries(HyroGrammClient PRIVATE
             Qt6::Core Qt6::Widgets Qt6::Network)
     else()
-        message(WARNING "Qt 6.4+ with Core, Network, Widgets, HttpServer, WebSockets, Sql not found. Only HyroCrypto/tests will be built. See README.md")
+        message(WARNING "Qt 6.8+ with Core, Network, Widgets, HttpServer, WebSockets, Sql not found. Only HyroCrypto/tests will be built. See README.md")
     endif()
 endif()
