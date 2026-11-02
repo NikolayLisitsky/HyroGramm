@@ -1,8 +1,8 @@
 #include "SymmetricContext.h"
+#include "SecureRandom.h"
 
 #include <algorithm>
 #include <fstream>
-#include <random>
 #include <stdexcept>
 #include <thread>
 
@@ -323,6 +323,19 @@ INFO ZerosPadding::remove_padding(INFO_SPAN data) const {
     return INFO(data.begin(), data.end() - static_cast<std::ptrdiff_t>(count));
 }
 
+INFO ZerosPadding::remove_padding_exact(INFO_SPAN data, std::size_t original_size) const {
+    validate_padding_block_size(block_size_);
+    if (data.empty() || data.size() % block_size_ != 0 ||
+        original_size >= data.size() || data.size() - original_size > block_size_) {
+        throw std::runtime_error("Invalid Zeros padding length");
+    }
+    if (!std::all_of(data.begin() + static_cast<std::ptrdiff_t>(original_size),
+                     data.end(), [](BYTE b) { return b == 0; })) {
+        throw std::runtime_error("Invalid Zeros padding contents");
+    }
+    return INFO(data.begin(), data.begin() + static_cast<std::ptrdiff_t>(original_size));
+}
+
 INFO ANSIX923Padding::make_padding(INFO_SPAN data) const {
     validate_padding_block_size(block_size_);
     const std::size_t count = padding_length(data.size(), block_size_);
@@ -382,11 +395,8 @@ INFO ISO10126Padding::make_padding(INFO_SPAN data) const {
     const std::size_t old_size = result.size();
     result.resize(old_size + count);
 
-    std::random_device rd;
-    std::mt19937 generator(rd());
-    std::uniform_int_distribution<unsigned> distribution(0, 255);
-    for (std::size_t i = old_size; i + 1 < result.size(); ++i) {
-        result[i] = static_cast<BYTE>(distribution(generator));
+    if (count > 1) {
+        hyro::crypto::secure_random_bytes(std::span<BYTE>(result.data() + old_size, count - 1));
     }
     result.back() = static_cast<BYTE>(count);
     return result;
@@ -472,6 +482,22 @@ INFO SymmetricEncryptingContext::decrypt_sync(INFO_SPAN data) const {
     const INFO padded = processor.decrypt(data);
     const auto padding = make_padding_object();
     return padding->remove_padding(padded);
+}
+
+INFO SymmetricEncryptingContext::encrypt_aligned_blocks(INFO_SPAN data) const {
+    if (data.empty() || data.size() % block_size_ != 0) {
+        throw std::invalid_argument("Expected non-empty aligned plaintext blocks");
+    }
+    ModeProcessor processor(algorithm_, encryption_mode_, iv_, additional_parameters_);
+    return processor.encrypt(data);
+}
+
+INFO SymmetricEncryptingContext::decrypt_aligned_blocks(INFO_SPAN data) const {
+    if (data.empty() || data.size() % block_size_ != 0) {
+        throw std::invalid_argument("Expected non-empty aligned ciphertext blocks");
+    }
+    ModeProcessor processor(algorithm_, encryption_mode_, iv_, additional_parameters_);
+    return processor.decrypt(data);
 }
 
 std::future<INFO> SymmetricEncryptingContext::encrypt(const INFO& data) const {

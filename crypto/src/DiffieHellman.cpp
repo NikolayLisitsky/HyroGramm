@@ -1,4 +1,5 @@
 #include "DiffieHellman.h"
+#include "SecureRandom.h"
 
 #include <boost/multiprecision/cpp_int.hpp>
 
@@ -10,18 +11,7 @@
 #include <stdexcept>
 #include <string_view>
 
-#ifdef _WIN32
-    #ifndef WIN32_LEAN_AND_MEAN
-        #define WIN32_LEAN_AND_MEAN
-    #endif
 
-    #ifndef NOMINMAX
-        #define NOMINMAX
-    #endif
-
-    #include <windows.h>
-    #include <bcrypt.h>
-#endif
 
 namespace hyro::crypto {
 namespace {
@@ -82,35 +72,6 @@ Bytes to_big_endian(cpp_int x, std::size_t byte_count) {
     }
     if (x != 0) throw std::overflow_error("Integer does not fit in fixed byte width");
     return result;
-}
-
-void secure_random_bytes(std::span<std::uint8_t> result) {
-#ifdef _WIN32
-    if (result.size() > 0xFFFFFFFFULL) throw std::length_error("Random request too large");
-    if (!result.empty() && BCryptGenRandom(nullptr, result.data(),
-          static_cast<ULONG>(result.size()), BCRYPT_USE_SYSTEM_PREFERRED_RNG) < 0) {
-        throw std::runtime_error("Windows CNG secure RNG failed");
-    }
-#else
-    if (result.empty()) return;
-    int fd = open("/dev/urandom", O_RDONLY
-    #ifdef O_CLOEXEC
-        | O_CLOEXEC
-    #endif
-    );
-    if (fd < 0) throw std::runtime_error("Could not open OS secure random device");
-    std::size_t filled = 0;
-    while (filled < result.size()) {
-        const auto n = read(fd, result.data() + filled, result.size() - filled);
-        if (n < 0 && errno == EINTR) continue;
-        if (n <= 0) {
-            close(fd);
-            throw std::runtime_error("OS secure random device read failed");
-        }
-        filled += static_cast<std::size_t>(n);
-    }
-    close(fd);
-#endif
 }
 
 cpp_int private_scalar(std::span<const std::uint8_t> secret) {

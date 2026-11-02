@@ -12,6 +12,8 @@ add_library(HyroCrypto STATIC
     crypto/src/Byte.cpp
     crypto/src/Camellia.cpp
     crypto/src/RC6.cpp
+    crypto/src/SecureRandom.cpp
+    crypto/src/SecureMessage.cpp
     crypto/src/KeyDerivation.cpp
     crypto/src/DiffieHellman.cpp
     crypto/src/SymmetricContext.cpp
@@ -51,6 +53,13 @@ if(HYROGRAMM_BUILD_TESTS)
 
         add_executable(hyro_rc6_demo tools/rc6_demo.cpp)
         target_link_libraries(hyro_rc6_demo PRIVATE HyroCrypto)
+
+        add_executable(hyro_secure_message_tests tests/secure_message_tests.cpp)
+        target_link_libraries(hyro_secure_message_tests PRIVATE HyroCrypto)
+        add_test(NAME HyroSecureMessageTest COMMAND hyro_secure_message_tests)
+
+        add_executable(hyro_secure_message_demo tools/secure_message_demo.cpp)
+        target_link_libraries(hyro_secure_message_demo PRIVATE HyroCrypto)
 
         add_executable(hyro_diffie_hellman_tests tests/diffie_hellman_tests.cpp)
         target_link_libraries(hyro_diffie_hellman_tests PRIVATE HyroCrypto)

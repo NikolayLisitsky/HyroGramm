@@ -88,3 +88,21 @@ ctest --test-dir build --output-on-failure
 В случае отсутствия заголовков Boost в UCRT64 CMake выдаст инструкцию установки.
 В демонстрации проверяется совпадение сеансового ключа и работа Camellia/RC6;
 секретные значения специально не печатаются. Подробности: `docs/07_diffie_hellman.md`.
+
+## Этап 4 — защищённые пакеты сообщений (IV, набивки, HMAC)
+
+Добавлены `SecureRandom` и `SecureMessage`. **Для будущего чата рекомендуется**
+`SecureMessage::seal(...)` / `SecureMessage::open(...)` вместо старых необеспеченных MAC
+методов `SymmetricEncryptingContext::encrypt/decrypt`. При переносе на Windows
+требуется системная `bcrypt` (уже подключена в CMake). Дополнительные пакеты не нужны.
+
+После обычной сборки:
+
+```powershell
+ctest --test-dir build --output-on-failure
+.\build\hyro_secure_message_demo.exe
+```
+
+Ожидается 5/5 CTest; демонстрация проверяет сохранение нулевых байтов в конце данных
+и отклонение модифицированного шифротекста для Camellia и RC6. Подробности
+протокола и ограничения безопасности — `docs/08_secure_messages.md`.

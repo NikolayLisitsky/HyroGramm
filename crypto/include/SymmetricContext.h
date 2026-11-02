@@ -53,6 +53,8 @@ public:
     using PaddingMethod::PaddingMethod;
     [[nodiscard]] INFO make_padding(INFO_SPAN data) const override;
     [[nodiscard]] INFO remove_padding(INFO_SPAN data) const override;
+    // Exactly preserves trailing zero bytes when the authenticated original length is known.
+    [[nodiscard]] INFO remove_padding_exact(INFO_SPAN data, std::size_t original_size) const;
 };
 
 class ANSIX923Padding final : public PaddingMethod {
@@ -98,6 +100,11 @@ public:
                                             const std::filesystem::path& output_file) const;
     [[nodiscard]] std::future<void> decrypt(const std::filesystem::path& input_file,
                                             const std::filesystem::path& output_file) const;
+
+    // Encrypt/decrypt blocks already padded to a non-empty multiple of block_size().
+    // Used by the authenticated message envelope, which verifies MAC before unpadding.
+    [[nodiscard]] INFO encrypt_aligned_blocks(INFO_SPAN data) const;
+    [[nodiscard]] INFO decrypt_aligned_blocks(INFO_SPAN data) const;
 
     [[nodiscard]] std::size_t block_size() const noexcept { return block_size_; }
     [[nodiscard]] encryptionMethods encryption_mode() const noexcept { return encryption_mode_; }
