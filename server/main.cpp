@@ -6,6 +6,10 @@
 #include "RoomSessions.h"
 #include "RoomProtocol.h"
 #include "DiffieHellman.h"
+#ifdef HYROGRAMM_ENABLE_RABBITMQ
+#include "RabbitRelay.h"
+#include "FragmentProtocol.h"
+#endif
 
 #include <QCoreApplication>
 #include <QHostAddress>
@@ -25,6 +29,7 @@
 #include <sodium.h>
 
 #include <stdexcept>
+#include <memory>
 
 namespace {
 using Status = QHttpServerResponse::StatusCode;
@@ -154,13 +159,30 @@ int main(int argc, char* argv[]) {
         return 1;
     }
     RoomSessions roomSessions;
+#ifdef HYROGRAMM_ENABLE_RABBITMQ
+    std::unique_ptr<hyro::server::RabbitRelay> broker;
+    const QString brokerUser = qEnvironmentVariable("HYRO_AMQP_USER");
+    const QString brokerPassword = qEnvironmentVariable("HYRO_AMQP_PASSWORD");
+    if (!brokerUser.isEmpty() && !brokerPassword.isEmpty()) {
+        hyro::server::RabbitRelay::Config config;
+        config.username = brokerUser;
+        config.password = brokerPassword;
+        config.host = environmentOr("HYRO_AMQP_HOST", "127.0.0.1");
+        config.port = environmentOr("HYRO_AMQP_PORT", "5672").toUShort();
+        config.vhost = environmentOr("HYRO_AMQP_VHOST", "/");
+        broker = std::make_unique<hyro::server::RabbitRelay>(config);
+        broker->start();
+    } else {
+        qWarning() << "RabbitMQ transport disabled: set HYRO_AMQP_USER and HYRO_AMQP_PASSWORD";
+    }
+#endif
 
     // Always spend an Argon2id verification on an unknown login to reduce account enumeration via timing.
     const QByteArray dummyHash = hyro::server::makePasswordHash(QStringLiteral("dummy-password-for-timing"));
     QHttpServer http;
     http.route("/health", []() {
         return QJsonObject{{"service", "HyroGrammServer"}, {"status", "ok"},
-                           {"version", "0.4.0"}};
+                           {"version", "0.5.0"}};
     });
 
     http.route("/api/auth/register", QHttpServerRequest::Method::Post,
@@ -321,7 +343,11 @@ int main(int argc, char* argv[]) {
     });
 
     http.route("/api/contacts/<arg>", QHttpServerRequest::Method::Delete,
-               [&store, &contacts, &rooms, &roomSessions, &db](
+               [&store, &contacts, &rooms, &roomSessions, &db
+#ifdef HYROGRAMM_ENABLE_RABBITMQ
+                   , &broker
+#endif
+               ](
                    const QString& idText, const QHttpServerRequest& request) -> QHttpServerResponse {
         Account me;
         if (!authenticated(request, store, &me)) return errorResponse("Unauthorized", Status::Unauthorized);
@@ -339,7 +365,12 @@ int main(int argc, char* argv[]) {
             db.rollback();
             return errorResponse("Database operation failed", Status::InternalServerError);
         }
-        for (qint64 roomId : closed) roomSessions.forget(roomId);
+        for (qint64 roomId : closed) {
+            roomSessions.forget(roomId);
+#ifdef HYROGRAMM_ENABLE_RABBITMQ
+            if (broker) broker->dropRoom(roomId, me.id, otherId);
+#endif
+        }
         return QHttpServerResponse(QJsonObject{{"status", "removed"}});
     });
 
@@ -425,7 +456,11 @@ int main(int argc, char* argv[]) {
     });
 
     http.route("/api/rooms/<arg>/leave", QHttpServerRequest::Method::Post,
-               [authorizedRoom, roomError, &store, &roomSessions](const QString& idText,
+               [authorizedRoom, roomError, &store, &roomSessions
+#ifdef HYROGRAMM_ENABLE_RABBITMQ
+                   , &broker
+#endif
+               ](const QString& idText,
                                               const QHttpServerRequest& request) -> QHttpServerResponse {
         RoomInfo room;
         const Status check = authorizedRoom(idText, request, &room);
@@ -434,6 +469,10 @@ int main(int argc, char* argv[]) {
         if (!authenticated(request, store, &me)) return roomError(Status::Unauthorized);
         if (roomSessions.leave(room, me.id, bearerDigest(request)) != RoomSessionResult::Done)
             return errorResponse("Not joined", Status::Conflict);
+#ifdef HYROGRAMM_ENABLE_RABBITMQ
+        // Old queued packets cannot be decrypted after DH key rotation.
+        if (broker) broker->dropRoom(room.id, room.creatorId, room.peerId);
+#endif
         return QHttpServerResponse(QJsonObject{{"status", "left"}});
     });
 
@@ -491,8 +530,82 @@ int main(int argc, char* argv[]) {
                 room.id, room.creatorId, room.peerId, room.options))}});
     });
 
+#ifdef HYROGRAMM_ENABLE_RABBITMQ
+    // Stage 8: the broker transports opaque ciphertext fragments only.
+    // NOTE: publishing is asynchronous. HTTP 202 is not a RabbitMQ publisher-confirm.
+    http.route("/api/rooms/<arg>/fragments", QHttpServerRequest::Method::Post,
+               [authorizedRoom, roomError, &store, &roomSessions, &broker](
+                   const QString& idText, const QHttpServerRequest& request) -> QHttpServerResponse {
+        RoomInfo room;
+        const Status check = authorizedRoom(idText, request, &room);
+        if (check != Status::Ok) return roomError(check);
+        Account me;
+        if (!authenticated(request, store, &me)) return roomError(Status::Unauthorized);
+        if (!roomSessions.isJoined(room, me.id, bearerDigest(request)))
+            return errorResponse("Join room before sending", Status::Conflict);
+        if (!broker || !broker->ready())
+            return errorResponse("RabbitMQ unavailable", Status::ServiceUnavailable);
+        if (!request.value("content-type").toLower().startsWith("application/json"))
+            return errorResponse("Expected JSON", Status::BadRequest);
+        hyro::server::FragmentInput fragment;
+        if (!hyro::server::decodeFragmentInput(request.body(), &fragment))
+            return errorResponse("Invalid packet_id, index, total or ciphertext_base64", Status::BadRequest);
+        const qint64 recipient = me.id == room.creatorId ? room.peerId : room.creatorId;
+        if (!broker->ensureInbox(room.id, recipient))
+            return QHttpServerResponse(QJsonObject{{"status", "queue_initializing"}}, Status::Accepted);
+        const QByteArray serialized = hyro::server::makeFragmentEnvelope(fragment, me.id);
+        if (!broker->publish(room.id, recipient, serialized))
+            return errorResponse("Could not queue fragment", Status::ServiceUnavailable);
+        return QHttpServerResponse(QJsonObject{{"status", "submitted_to_transport"},
+                {"packet_id", fragment.packetId}, {"index", fragment.index}}, Status::Accepted);
+    });
+
+    http.route("/api/rooms/<arg>/fragments", QHttpServerRequest::Method::Get,
+               [authorizedRoom, roomError, &store, &roomSessions, &broker](
+                   const QString& idText, const QHttpServerRequest& request) -> QHttpServerResponse {
+        RoomInfo room;
+        const Status check = authorizedRoom(idText, request, &room);
+        if (check != Status::Ok) return roomError(check);
+        Account me;
+        if (!authenticated(request, store, &me)) return roomError(Status::Unauthorized);
+        if (!roomSessions.isJoined(room, me.id, bearerDigest(request)))
+            return errorResponse("Join room before receiving", Status::Conflict);
+        if (!broker || !broker->ready())
+            return errorResponse("RabbitMQ unavailable", Status::ServiceUnavailable);
+        if (!broker->ensureInbox(room.id, me.id))
+            return QHttpServerResponse(QJsonObject{{"status", "queue_initializing"},
+                                                 {"fragments", QJsonArray{}}}, Status::Accepted);
+        return QHttpServerResponse(QJsonObject{{"status", "ok"},
+                                             {"fragments", broker->pending(room.id, me.id)}});
+    });
+
+    http.route("/api/rooms/<arg>/fragments/<arg>/ack", QHttpServerRequest::Method::Post,
+               [authorizedRoom, roomError, &store, &roomSessions, &broker](
+                   const QString& idText, const QString& receiptId,
+                   const QHttpServerRequest& request) -> QHttpServerResponse {
+        RoomInfo room;
+        const Status check = authorizedRoom(idText, request, &room);
+        if (check != Status::Ok) return roomError(check);
+        Account me;
+        if (!authenticated(request, store, &me)) return roomError(Status::Unauthorized);
+        if (!roomSessions.isJoined(room, me.id, bearerDigest(request)))
+            return errorResponse("Join room before acknowledging", Status::Conflict);
+        if (!broker || !broker->ready())
+            return errorResponse("RabbitMQ unavailable", Status::ServiceUnavailable);
+        if (QUuid(receiptId).isNull())
+            return errorResponse("Invalid receipt id", Status::BadRequest);
+        if (!broker->acknowledge(room.id, me.id, receiptId))
+            return errorResponse("Receipt not found or no longer valid", Status::NotFound);
+        return QHttpServerResponse(QJsonObject{{"status", "acknowledged"}});
+    });
+#endif
+
     http.route("/api/rooms/<arg>/close", QHttpServerRequest::Method::Post,
-               [authorizedRoom, roomError, &store, &rooms, &roomSessions](const QString& idText,
+               [authorizedRoom, roomError, &store, &rooms, &roomSessions
+#ifdef HYROGRAMM_ENABLE_RABBITMQ
+                   , &broker
+#endif
+               ](const QString& idText,
                                               const QHttpServerRequest& request) -> QHttpServerResponse {
         RoomInfo room;
         const Status check = authorizedRoom(idText, request, &room);
@@ -505,6 +618,9 @@ int main(int argc, char* argv[]) {
         if (result == hyro::server::RoomCloseResult::NotFound)
             return errorResponse("Room not found", Status::NotFound);
         roomSessions.forget(room.id);
+#ifdef HYROGRAMM_ENABLE_RABBITMQ
+        if (broker) broker->dropRoom(room.id, room.creatorId, room.peerId);
+#endif
         return QHttpServerResponse(QJsonObject{{"status", "closed"}});
     });
 
@@ -514,6 +630,6 @@ int main(int argc, char* argv[]) {
         qCritical() << "Cannot bind to 127.0.0.1:8080:" << tcp.errorString();
         return 1;
     }
-    qInfo() << "HyroGrammServer: PostgreSQL connected, auth/contacts/rooms API on http://127.0.0.1:8080";
+    qInfo() << "HyroGrammServer: PostgreSQL connected, auth/contacts/rooms/fragments API on http://127.0.0.1:8080";
     return app.exec();
 }

@@ -1,5 +1,5 @@
 cmake_minimum_required(VERSION 3.24)
-project(HyroGramm VERSION 0.4.0 LANGUAGES CXX)
+project(HyroGramm VERSION 0.5.0 LANGUAGES CXX)
 
 set(CMAKE_CXX_STANDARD 20)
 set(CMAKE_CXX_STANDARD_REQUIRED ON)
@@ -7,6 +7,7 @@ set(CMAKE_CXX_EXTENSIONS OFF)
 
 option(HYROGRAMM_BUILD_APPS "Build experimental Qt client and server" ON)
 option(HYROGRAMM_BUILD_TESTS "Build crypto smoke tests" ON)
+option(HYROGRAMM_ENABLE_RABBITMQ "Enable RabbitMQ transport in server" ON)
 
 add_library(HyroCrypto STATIC
     crypto/src/Byte.cpp
@@ -81,6 +82,9 @@ if(HYROGRAMM_BUILD_APPS)
         # Only the server/auth layer uses libsodium (Argon2id for password storage).
         find_path(SODIUM_INCLUDE_DIR NAMES sodium.h REQUIRED)
         find_library(SODIUM_LIBRARY NAMES sodium libsodium REQUIRED)
+        if(HYROGRAMM_ENABLE_RABBITMQ)
+            find_package(amqpcpp CONFIG REQUIRED)
+        endif()
         add_executable(HyroGrammServer
             server/main.cpp
             server/src/AuthSecurity.cpp
@@ -88,6 +92,11 @@ if(HYROGRAMM_BUILD_APPS)
             server/src/ContactStore.cpp
             server/src/RoomStore.cpp
             server/src/RoomSessions.cpp)
+        if(HYROGRAMM_ENABLE_RABBITMQ)
+            target_sources(HyroGrammServer PRIVATE server/src/RabbitRelay.cpp)
+            target_compile_definitions(HyroGrammServer PRIVATE HYROGRAMM_ENABLE_RABBITMQ=1 NOMINMAX)
+            target_link_libraries(HyroGrammServer PRIVATE amqpcpp)
+        endif()
         target_include_directories(HyroGrammServer PRIVATE server/include ${SODIUM_INCLUDE_DIR})
         target_link_libraries(HyroGrammServer PRIVATE
             Qt6::Core Qt6::Network Qt6::HttpServer Qt6::Sql HyroCrypto ${SODIUM_LIBRARY})
@@ -106,6 +115,11 @@ if(HYROGRAMM_BUILD_APPS)
             target_include_directories(hyro_contact_rules_tests PRIVATE server/include)
             target_link_libraries(hyro_contact_rules_tests PRIVATE Qt6::Core)
             add_test(NAME HyroContactRulesTest COMMAND hyro_contact_rules_tests)
+
+            add_executable(hyro_fragment_protocol_tests server/tests/fragment_protocol_tests.cpp)
+            target_include_directories(hyro_fragment_protocol_tests PRIVATE server/include)
+            target_link_libraries(hyro_fragment_protocol_tests PRIVATE Qt6::Core)
+            add_test(NAME HyroFragmentProtocolTest COMMAND hyro_fragment_protocol_tests)
 
             add_executable(hyro_room_rules_tests
                 server/tests/room_rules_tests.cpp server/src/RoomSessions.cpp)

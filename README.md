@@ -156,3 +156,10 @@ Set-ExecutionPolicy -Scope Process -ExecutionPolicy Bypass
 Ожидается 8/8 тестов (когда Qt и PostgreSQL настроены) и `ALL PASS` у
 HTTP smoke-test. На следующем этапе: RabbitMQ, доставка шифротекста и
 обязательная доработка аутентификации обмена ключами.
+
+
+## Stage 8 — RabbitMQ transport (experimental)
+
+See `docs/12_rabbitmq.md` for installation, environment variables, HTTP
+fragment endpoints and limitations. With `HYROGRAMM_ENABLE_RABBITMQ=ON`
+this stage requires MSYS2 UCRT64 package `mingw-w64-ucrt-x86_64-amqp-cpp`.
