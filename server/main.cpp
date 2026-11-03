@@ -1,5 +1,7 @@
 #include "AuthSecurity.h"
 #include "AuthStore.h"
+#include "ContactRules.h"
+#include "ContactStore.h"
 
 #include <QCoreApplication>
 #include <QHostAddress>
@@ -9,6 +11,8 @@
 #include <QJsonDocument>
 #include <QJsonObject>
 #include <QJsonParseError>
+#include <QJsonArray>
+#include <QUrlQuery>
 #include <QSqlDatabase>
 #include <QSqlError>
 #include <QTcpServer>
@@ -22,6 +26,9 @@ namespace {
 using Status = QHttpServerResponse::StatusCode;
 using hyro::server::Account;
 using hyro::server::AuthStore;
+using hyro::server::ContactStore;
+using hyro::server::ContactActionResult;
+using hyro::server::ContactRequestResult;
 
 QHttpServerResponse errorResponse(const QString& message, Status code) {
     return QHttpServerResponse(QJsonObject{{QStringLiteral("error"), message}}, code);
@@ -46,6 +53,36 @@ QByteArray bearerDigest(const QHttpServerRequest& request) {
     const QByteArray header = request.value("authorization");
     if (!header.startsWith("Bearer ")) return {};
     return hyro::server::sessionTokenDigest(header.mid(7));
+}
+
+bool parseTargetLogin(const QHttpServerRequest& request, QString* login) {
+    const QByteArray bytes = request.body();
+    if (bytes.isEmpty() || bytes.size() > 512 ||
+        !request.value("content-type").toLower().startsWith("application/json")) return false;
+    QJsonParseError parseError;
+    const QJsonDocument parsed = QJsonDocument::fromJson(bytes, &parseError);
+    if (parseError.error != QJsonParseError::NoError || !parsed.isObject()) return false;
+    const QJsonValue value = parsed.object().value(QStringLiteral("login"));
+    if (!value.isString()) return false;
+    *login = value.toString();
+    return hyro::server::isValidLogin(*login);
+}
+
+bool authenticated(const QHttpServerRequest& request, AuthStore& store, Account* account) {
+    const QByteArray digest = bearerDigest(request);
+    return !digest.isEmpty() && store.accountForSession(digest, account);
+}
+
+QHttpServerResponse actionResponse(ContactActionResult result, const QString& success) {
+    switch (result) {
+        case ContactActionResult::Done:
+            return QHttpServerResponse(QJsonObject{{"status", success}});
+        case ContactActionResult::NotFound:
+            return errorResponse("Request or contact not found", Status::NotFound);
+        case ContactActionResult::Failed:
+            return errorResponse("Database operation failed", Status::InternalServerError);
+    }
+    return errorResponse("Server error", Status::InternalServerError);
 }
 
 QString environmentOr(const char* name, const char* fallback) {
@@ -91,12 +128,20 @@ int main(int argc, char* argv[]) {
     }
     store.deleteExpiredSessions();
 
+    ContactStore contacts(db);
+    const QString contactsSchemaPath = QCoreApplication::applicationDirPath()
+        + QStringLiteral("/002_contacts.sql");
+    if (!contacts.applySchema(contactsSchemaPath)) {
+        qCritical() << "Cannot create/verify contact schema:" << contactsSchemaPath;
+        return 1;
+    }
+
     // Always spend an Argon2id verification on an unknown login to reduce account enumeration via timing.
     const QByteArray dummyHash = hyro::server::makePasswordHash(QStringLiteral("dummy-password-for-timing"));
     QHttpServer http;
     http.route("/health", []() {
         return QJsonObject{{"service", "HyroGrammServer"}, {"status", "ok"},
-                           {"version", "0.2.0"}};
+                           {"version", "0.3.0"}};
     });
 
     http.route("/api/auth/register", QHttpServerRequest::Method::Post,
@@ -163,12 +208,114 @@ int main(int argc, char* argv[]) {
         return QHttpServerResponse(QJsonObject{{"status", "logged_out"}});
     });
 
-    // Stage 5: localhost ONLY. HTTP without TLS is unsafe on untrusted networks.
+    // Stage 6: users are searchable only with a valid bearer token.
+    http.route("/api/users/search", QHttpServerRequest::Method::Get,
+               [&store, &contacts](const QHttpServerRequest& request) -> QHttpServerResponse {
+        Account me;
+        if (!authenticated(request, store, &me)) return errorResponse("Unauthorized", Status::Unauthorized);
+        const QString prefix = request.query().queryItemValue(QStringLiteral("prefix"));
+        if (!hyro::server::validContactSearchPrefix(prefix))
+            return errorResponse("prefix must have 2-32 lowercase ASCII characters", Status::BadRequest);
+        QJsonArray users;
+        if (!contacts.searchUsers(me.id, prefix, &users))
+            return errorResponse("Database operation failed", Status::InternalServerError);
+        return QHttpServerResponse(QJsonObject{{"users", users}});
+    });
+
+    http.route("/api/contacts/requests", QHttpServerRequest::Method::Post,
+               [&store, &contacts](const QHttpServerRequest& request) -> QHttpServerResponse {
+        Account me;
+        if (!authenticated(request, store, &me)) return errorResponse("Unauthorized", Status::Unauthorized);
+        QString login;
+        if (!parseTargetLogin(request, &login))
+            return errorResponse("Expected JSON with valid login", Status::BadRequest);
+        qint64 id = 0;
+        switch (contacts.sendRequest(me.id, login, &id)) {
+            case ContactRequestResult::Created:
+                return QHttpServerResponse(QJsonObject{{"request_id", QString::number(id)},
+                                                       {"status", "pending"}}, Status::Created);
+            case ContactRequestResult::SelfRequest:
+                return errorResponse("Cannot add yourself", Status::BadRequest);
+            case ContactRequestResult::RecipientNotFound:
+                return errorResponse("User not found", Status::NotFound);
+            case ContactRequestResult::AlreadyRequested:
+                return errorResponse("Request already sent", Status::Conflict);
+            case ContactRequestResult::IncomingRequestExists:
+                return errorResponse("Incoming request already exists", Status::Conflict);
+            case ContactRequestResult::AlreadyContacts:
+                return errorResponse("Already contacts", Status::Conflict);
+            case ContactRequestResult::Failed:
+                return errorResponse("Database operation failed", Status::InternalServerError);
+        }
+        return errorResponse("Server error", Status::InternalServerError);
+    });
+
+    http.route("/api/contacts/requests", QHttpServerRequest::Method::Get,
+               [&store, &contacts](const QHttpServerRequest& request) -> QHttpServerResponse {
+        Account me;
+        if (!authenticated(request, store, &me)) return errorResponse("Unauthorized", Status::Unauthorized);
+        QJsonArray incoming, outgoing;
+        if (!contacts.listRequests(me.id, &incoming, &outgoing))
+            return errorResponse("Database operation failed", Status::InternalServerError);
+        return QHttpServerResponse(QJsonObject{{"incoming", incoming}, {"outgoing", outgoing}});
+    });
+
+    http.route("/api/contacts/requests/<arg>/accept", QHttpServerRequest::Method::Post,
+               [&store, &contacts](const QString& idText, const QHttpServerRequest& request) -> QHttpServerResponse {
+        Account me;
+        if (!authenticated(request, store, &me)) return errorResponse("Unauthorized", Status::Unauthorized);
+        qint64 id = 0;
+        if (!hyro::server::parsePositiveId(idText, &id))
+            return errorResponse("Invalid request id", Status::BadRequest);
+        return actionResponse(contacts.accept(me.id, id), QStringLiteral("accepted"));
+    });
+
+    http.route("/api/contacts/requests/<arg>/reject", QHttpServerRequest::Method::Post,
+               [&store, &contacts](const QString& idText, const QHttpServerRequest& request) -> QHttpServerResponse {
+        Account me;
+        if (!authenticated(request, store, &me)) return errorResponse("Unauthorized", Status::Unauthorized);
+        qint64 id = 0;
+        if (!hyro::server::parsePositiveId(idText, &id))
+            return errorResponse("Invalid request id", Status::BadRequest);
+        return actionResponse(contacts.reject(me.id, id), QStringLiteral("rejected"));
+    });
+
+    http.route("/api/contacts/requests/<arg>", QHttpServerRequest::Method::Delete,
+               [&store, &contacts](const QString& idText, const QHttpServerRequest& request) -> QHttpServerResponse {
+        Account me;
+        if (!authenticated(request, store, &me)) return errorResponse("Unauthorized", Status::Unauthorized);
+        qint64 id = 0;
+        if (!hyro::server::parsePositiveId(idText, &id))
+            return errorResponse("Invalid request id", Status::BadRequest);
+        return actionResponse(contacts.cancel(me.id, id), QStringLiteral("cancelled"));
+    });
+
+    http.route("/api/contacts", QHttpServerRequest::Method::Get,
+               [&store, &contacts](const QHttpServerRequest& request) -> QHttpServerResponse {
+        Account me;
+        if (!authenticated(request, store, &me)) return errorResponse("Unauthorized", Status::Unauthorized);
+        QJsonArray list;
+        if (!contacts.listContacts(me.id, &list))
+            return errorResponse("Database operation failed", Status::InternalServerError);
+        return QHttpServerResponse(QJsonObject{{"contacts", list}});
+    });
+
+    http.route("/api/contacts/<arg>", QHttpServerRequest::Method::Delete,
+               [&store, &contacts](const QString& idText, const QHttpServerRequest& request) -> QHttpServerResponse {
+        Account me;
+        if (!authenticated(request, store, &me)) return errorResponse("Unauthorized", Status::Unauthorized);
+        qint64 otherId = 0;
+        if (!hyro::server::parsePositiveId(idText, &otherId))
+            return errorResponse("Invalid user id", Status::BadRequest);
+        return actionResponse(contacts.remove(me.id, otherId), QStringLiteral("removed"));
+    });
+
+    // Development only: no TLS, no rate limiting yet; keep localhost binding.
     QTcpServer tcp;
     if (!tcp.listen(QHostAddress::LocalHost, 8080) || !http.bind(&tcp)) {
         qCritical() << "Cannot bind to 127.0.0.1:8080:" << tcp.errorString();
         return 1;
     }
-    qInfo() << "HyroGrammServer: PostgreSQL connected, auth API on http://127.0.0.1:8080";
+    qInfo() << "HyroGrammServer: PostgreSQL connected, auth/contacts API on http://127.0.0.1:8080";
     return app.exec();
 }

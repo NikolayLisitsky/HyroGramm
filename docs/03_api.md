@@ -68,3 +68,9 @@ The server now implements:
 See `docs/09_postgresql_auth.md` for exact commands. These routes are
 implemented for localhost-only development. Earlier API plans in this file
 are proposals until explicitly marked implemented.
+
+## Stage 6: Contacts (implemented on server)
+
+All endpoints require a valid bearer token. Search: `GET /api/users/search?prefix=al`. Request: `POST /api/contacts/requests` JSON `{"login":"alice"}`. List requests: `GET /api/contacts/requests`. Accept/reject: `POST /api/contacts/requests/{id}/accept` or `/reject`. Cancel outgoing request: `DELETE /api/contacts/requests/{id}`. List contacts: `GET /api/contacts`. Remove: `DELETE /api/contacts/{user_id}`.
+
+See `docs/10_contacts.md` for schemas, error codes, and testing.

@@ -1,8 +1,8 @@
-# HyroGramm — этап 5: PostgreSQL и авторизация
+# HyroGramm — этап 6: управление контактами
 
 Курсовой проект по основам криптографии, оценка «отлично», вариант №6: **Camellia + RC6**.
 
-**Состояние:** Camellia и RC6 протестированы (ключи 128/192/256 бит). Реализован локальный модуль Диффи — Хеллмана с HKDF-SHA256. Сервер теперь реализует регистрацию, вход и сессии через PostgreSQL. RabbitMQ, сетевой обмен ключами, контакты и полноценный мессенджер ещё не реализованы.
+**Состояние:** Camellia и RC6 протестированы (ключи 128/192/256 бит). Реализован локальный модуль Диффи — Хеллмана с HKDF-SHA256. Сервер теперь реализует регистрацию, вход и сессии через PostgreSQL. Реализованы серверные заявки и контакты. RabbitMQ, сетевой обмен ключами и полноценный мессенджер ещё не реализованы.
 
 ## Что находится внутри
 
@@ -120,3 +120,16 @@ connection and libsodium; it will refuse to start without them.
 **Important:** the authentication HTTP API listens on localhost and is not
 ready for exposure to the internet. Contact management, chat rooms and
 RabbitMQ are not implemented in this stage.
+
+## Этап 6 — контакты (новое)
+
+Добавлены таблица `contact_links`, класс `ContactStore`, серверные маршруты поиска, заявок и контактов. Все действия требуют авторизации. При запуске сервер автоматически создаёт недостающую таблицу.
+
+После сборки и запуска сервера:
+
+```powershell
+Set-ExecutionPolicy -Scope Process -ExecutionPolicy Bypass
+.\scripts\contacts_smoke.ps1
+```
+
+Подробности: `docs/10_contacts.md`. Сам клиентский интерфейс контактов пока не реализован.
