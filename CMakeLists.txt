@@ -1,5 +1,5 @@
 cmake_minimum_required(VERSION 3.24)
-project(HyroGramm VERSION 0.3.0 LANGUAGES CXX)
+project(HyroGramm VERSION 0.4.0 LANGUAGES CXX)
 
 set(CMAKE_CXX_STANDARD 20)
 set(CMAKE_CXX_STANDARD_REQUIRED ON)
@@ -67,6 +67,11 @@ if(HYROGRAMM_BUILD_TESTS)
 
         add_executable(hyro_diffie_hellman_demo tools/diffie_hellman_demo.cpp)
         target_link_libraries(hyro_diffie_hellman_demo PRIVATE HyroCrypto)
+
+        add_executable(hyro_room_public_keygen tools/room_public_keygen.cpp)
+        target_link_libraries(hyro_room_public_keygen PRIVATE HyroCrypto)
+        add_executable(hyro_room_crypto_demo tools/room_crypto_demo.cpp)
+        target_link_libraries(hyro_room_crypto_demo PRIVATE HyroCrypto)
     endif()
 endif()
 
@@ -80,12 +85,15 @@ if(HYROGRAMM_BUILD_APPS)
             server/main.cpp
             server/src/AuthSecurity.cpp
             server/src/AuthStore.cpp
-            server/src/ContactStore.cpp)
+            server/src/ContactStore.cpp
+            server/src/RoomStore.cpp
+            server/src/RoomSessions.cpp)
         target_include_directories(HyroGrammServer PRIVATE server/include ${SODIUM_INCLUDE_DIR})
         target_link_libraries(HyroGrammServer PRIVATE
-            Qt6::Core Qt6::Network Qt6::HttpServer Qt6::Sql ${SODIUM_LIBRARY})
+            Qt6::Core Qt6::Network Qt6::HttpServer Qt6::Sql HyroCrypto ${SODIUM_LIBRARY})
         configure_file(server/sql/001_auth.sql "${CMAKE_CURRENT_BINARY_DIR}/001_auth.sql" COPYONLY)
         configure_file(server/sql/002_contacts.sql "${CMAKE_CURRENT_BINARY_DIR}/002_contacts.sql" COPYONLY)
+        configure_file(server/sql/003_rooms.sql "${CMAKE_CURRENT_BINARY_DIR}/003_rooms.sql" COPYONLY)
         if(HYROGRAMM_BUILD_TESTS AND BUILD_TESTING)
             add_executable(hyro_auth_security_tests
                 server/tests/auth_security_tests.cpp
@@ -98,6 +106,12 @@ if(HYROGRAMM_BUILD_APPS)
             target_include_directories(hyro_contact_rules_tests PRIVATE server/include)
             target_link_libraries(hyro_contact_rules_tests PRIVATE Qt6::Core)
             add_test(NAME HyroContactRulesTest COMMAND hyro_contact_rules_tests)
+
+            add_executable(hyro_room_rules_tests
+                server/tests/room_rules_tests.cpp server/src/RoomSessions.cpp)
+            target_include_directories(hyro_room_rules_tests PRIVATE server/include)
+            target_link_libraries(hyro_room_rules_tests PRIVATE Qt6::Core Qt6::Sql)
+            add_test(NAME HyroRoomRulesTest COMMAND hyro_room_rules_tests)
         endif()
 
         add_executable(HyroGrammClient WIN32 client/main.cpp)

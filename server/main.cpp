@@ -2,6 +2,10 @@
 #include "AuthStore.h"
 #include "ContactRules.h"
 #include "ContactStore.h"
+#include "RoomStore.h"
+#include "RoomSessions.h"
+#include "RoomProtocol.h"
+#include "DiffieHellman.h"
 
 #include <QCoreApplication>
 #include <QHostAddress>
@@ -29,6 +33,12 @@ using hyro::server::AuthStore;
 using hyro::server::ContactStore;
 using hyro::server::ContactActionResult;
 using hyro::server::ContactRequestResult;
+using hyro::server::RoomInfo;
+using hyro::server::RoomStore;
+using hyro::server::RoomSessions;
+using hyro::server::RoomLookupResult;
+using hyro::server::RoomCreateResult;
+using hyro::server::RoomSessionResult;
 
 QHttpServerResponse errorResponse(const QString& message, Status code) {
     return QHttpServerResponse(QJsonObject{{QStringLiteral("error"), message}}, code);
@@ -136,12 +146,21 @@ int main(int argc, char* argv[]) {
         return 1;
     }
 
+    RoomStore rooms(db);
+    const QString roomsSchemaPath = QCoreApplication::applicationDirPath()
+        + QStringLiteral("/003_rooms.sql");
+    if (!rooms.applySchema(roomsSchemaPath)) {
+        qCritical() << "Cannot create/verify rooms schema:" << roomsSchemaPath;
+        return 1;
+    }
+    RoomSessions roomSessions;
+
     // Always spend an Argon2id verification on an unknown login to reduce account enumeration via timing.
     const QByteArray dummyHash = hyro::server::makePasswordHash(QStringLiteral("dummy-password-for-timing"));
     QHttpServer http;
     http.route("/health", []() {
         return QJsonObject{{"service", "HyroGrammServer"}, {"status", "ok"},
-                           {"version", "0.3.0"}};
+                           {"version", "0.4.0"}};
     });
 
     http.route("/api/auth/register", QHttpServerRequest::Method::Post,
@@ -201,10 +220,11 @@ int main(int argc, char* argv[]) {
     });
 
     http.route("/api/auth/logout", QHttpServerRequest::Method::Post,
-               [&store](const QHttpServerRequest& request) -> QHttpServerResponse {
+               [&store, &roomSessions](const QHttpServerRequest& request) -> QHttpServerResponse {
         const QByteArray digest = bearerDigest(request);
         if (digest.isEmpty() || !store.revokeSession(digest))
             return errorResponse("Unauthorized", Status::Unauthorized);
+        roomSessions.forgetToken(digest);
         return QHttpServerResponse(QJsonObject{{"status", "logged_out"}});
     });
 
@@ -301,13 +321,191 @@ int main(int argc, char* argv[]) {
     });
 
     http.route("/api/contacts/<arg>", QHttpServerRequest::Method::Delete,
-               [&store, &contacts](const QString& idText, const QHttpServerRequest& request) -> QHttpServerResponse {
+               [&store, &contacts, &rooms, &roomSessions, &db](
+                   const QString& idText, const QHttpServerRequest& request) -> QHttpServerResponse {
         Account me;
         if (!authenticated(request, store, &me)) return errorResponse("Unauthorized", Status::Unauthorized);
         qint64 otherId = 0;
         if (!hyro::server::parsePositiveId(idText, &otherId))
             return errorResponse("Invalid user id", Status::BadRequest);
-        return actionResponse(contacts.remove(me.id, otherId), QStringLiteral("removed"));
+        if (!db.transaction()) return errorResponse("Database transaction failed", Status::InternalServerError);
+        const auto result = contacts.remove(me.id, otherId);
+        if (result != ContactActionResult::Done) {
+            db.rollback();
+            return actionResponse(result, QStringLiteral("removed"));
+        }
+        QList<qint64> closed;
+        if (!rooms.closeForPair(me.id, otherId, &closed) || !db.commit()) {
+            db.rollback();
+            return errorResponse("Database operation failed", Status::InternalServerError);
+        }
+        for (qint64 roomId : closed) roomSessions.forget(roomId);
+        return QHttpServerResponse(QJsonObject{{"status", "removed"}});
+    });
+
+    // Stage 7: authenticated room metadata and temporary DH public-key relay.
+    // This API does NOT authenticate DH key ownership. Clients must later check
+    // an independently verified identity key/signature or out-of-band fingerprints.
+    http.route("/api/rooms", QHttpServerRequest::Method::Post,
+               [&store, &rooms](const QHttpServerRequest& request) -> QHttpServerResponse {
+        Account me;
+        if (!authenticated(request, store, &me)) return errorResponse("Unauthorized", Status::Unauthorized);
+        if (!request.value("content-type").toLower().startsWith("application/json"))
+            return errorResponse("Expected JSON", Status::BadRequest);
+        hyro::server::RoomOptions options;
+        QString peerLogin;
+        if (!hyro::server::parseRoomCreateBody(request.body(), &options, &peerLogin) ||
+            !hyro::server::isValidLogin(peerLogin))
+            return errorResponse("Invalid contact_login, cipher, mode or padding", Status::BadRequest);
+        RoomInfo info;
+        switch (rooms.create(me.id, peerLogin, options, &info)) {
+            case RoomCreateResult::Created:
+                return QHttpServerResponse(hyro::server::roomInfoJson(info), Status::Created);
+            case RoomCreateResult::NotContact:
+                return errorResponse("User is not an accepted contact", Status::Forbidden);
+            case RoomCreateResult::AlreadyOpen:
+                return errorResponse("An open room for these contacts already exists", Status::Conflict);
+            case RoomCreateResult::Failed:
+                return errorResponse("Database operation failed", Status::InternalServerError);
+        }
+        return errorResponse("Server error", Status::InternalServerError);
+    });
+
+    http.route("/api/rooms", QHttpServerRequest::Method::Get,
+               [&store, &rooms](const QHttpServerRequest& request) -> QHttpServerResponse {
+        Account me;
+        if (!authenticated(request, store, &me)) return errorResponse("Unauthorized", Status::Unauthorized);
+        QJsonArray values;
+        if (!rooms.listOpen(me.id, &values))
+            return errorResponse("Database operation failed", Status::InternalServerError);
+        return QHttpServerResponse(QJsonObject{{"rooms", values}});
+    });
+
+    auto authorizedRoom = [&store, &rooms](const QString& idText,
+                                          const QHttpServerRequest& request,
+                                          RoomInfo* room) -> Status {
+        Account me;
+        if (!authenticated(request, store, &me)) return Status::Unauthorized;
+        qint64 id = 0;
+        if (!hyro::server::parsePositiveId(idText, &id)) return Status::BadRequest;
+        const auto found = rooms.findOpen(id, me.id, room);
+        if (found == RoomLookupResult::Failed) return Status::InternalServerError;
+        if (found == RoomLookupResult::NotFound) return Status::NotFound;
+        return Status::Ok;
+    };
+    auto roomError = [](Status code) -> QHttpServerResponse {
+        switch (code) {
+            case Status::Unauthorized: return errorResponse("Unauthorized", code);
+            case Status::BadRequest: return errorResponse("Invalid room id", code);
+            case Status::NotFound: return errorResponse("Room not found", code);
+            default: return errorResponse("Database operation failed", code);
+        }
+    };
+
+    http.route("/api/rooms/<arg>", QHttpServerRequest::Method::Get,
+               [authorizedRoom, roomError](const QString& idText,
+                                             const QHttpServerRequest& request) -> QHttpServerResponse {
+        RoomInfo room;
+        const Status check = authorizedRoom(idText, request, &room);
+        if (check != Status::Ok) return roomError(check);
+        return QHttpServerResponse(hyro::server::roomInfoJson(room));
+    });
+
+    http.route("/api/rooms/<arg>/join", QHttpServerRequest::Method::Post,
+               [authorizedRoom, roomError, &store, &roomSessions](const QString& idText,
+                                              const QHttpServerRequest& request) -> QHttpServerResponse {
+        RoomInfo room;
+        const Status check = authorizedRoom(idText, request, &room);
+        if (check != Status::Ok) return roomError(check);
+        Account me;
+        if (!authenticated(request, store, &me)) return roomError(Status::Unauthorized);
+        roomSessions.join(room, me.id, bearerDigest(request));
+        return QHttpServerResponse(QJsonObject{{"status", "joined"},
+            {"session", roomSessions.status(room, me.id, bearerDigest(request))}});
+    });
+
+    http.route("/api/rooms/<arg>/leave", QHttpServerRequest::Method::Post,
+               [authorizedRoom, roomError, &store, &roomSessions](const QString& idText,
+                                              const QHttpServerRequest& request) -> QHttpServerResponse {
+        RoomInfo room;
+        const Status check = authorizedRoom(idText, request, &room);
+        if (check != Status::Ok) return roomError(check);
+        Account me;
+        if (!authenticated(request, store, &me)) return roomError(Status::Unauthorized);
+        if (roomSessions.leave(room, me.id, bearerDigest(request)) != RoomSessionResult::Done)
+            return errorResponse("Not joined", Status::Conflict);
+        return QHttpServerResponse(QJsonObject{{"status", "left"}});
+    });
+
+    http.route("/api/rooms/<arg>/dh/public-key", QHttpServerRequest::Method::Post,
+               [authorizedRoom, roomError, &store, &roomSessions](const QString& idText,
+                                              const QHttpServerRequest& request) -> QHttpServerResponse {
+        RoomInfo room;
+        const Status check = authorizedRoom(idText, request, &room);
+        if (check != Status::Ok) return roomError(check);
+        Account me;
+        if (!authenticated(request, store, &me)) return roomError(Status::Unauthorized);
+        if (!roomSessions.isJoined(room, me.id, bearerDigest(request)))
+            return errorResponse("Join room before publishing a key", Status::Conflict);
+        const QByteArray data = request.body();
+        if (data.isEmpty() || data.size() > 2048 ||
+            !request.value("content-type").toLower().startsWith("application/json"))
+            return errorResponse("Expected public_key_hex JSON", Status::BadRequest);
+        QJsonParseError jsonError;
+        const QJsonDocument doc = QJsonDocument::fromJson(data, &jsonError);
+        if (jsonError.error != QJsonParseError::NoError || !doc.isObject() ||
+            !doc.object().value(QStringLiteral("public_key_hex")).isString())
+            return errorResponse("Expected public_key_hex JSON", Status::BadRequest);
+        const QByteArray hex = doc.object().value(QStringLiteral("public_key_hex")).toString().toLatin1();
+        QByteArray decoded;
+        if (!hyro::server::decodeDhPublicKeyHex(hex, &decoded) ||
+            !hyro::crypto::DiffieHellman::validate_public_key(
+                std::span<const std::uint8_t>(reinterpret_cast<const std::uint8_t*>(decoded.constData()),
+                                              std::size_t(decoded.size()))))
+            return errorResponse("Invalid ffdhe3072 public key", Status::BadRequest);
+        const auto outcome = roomSessions.publish(room, me.id, bearerDigest(request), decoded);
+        decoded.fill(char(0));
+        if (outcome == RoomSessionResult::AlreadyPublished)
+            return errorResponse("Key already published; leave and rejoin to rotate", Status::Conflict);
+        if (outcome != RoomSessionResult::Done)
+            return errorResponse("Not joined", Status::Conflict);
+        return QHttpServerResponse(QJsonObject{{"status", "published"}});
+    });
+
+    http.route("/api/rooms/<arg>/dh/peer-key", QHttpServerRequest::Method::Get,
+               [authorizedRoom, roomError, &store, &roomSessions](const QString& idText,
+                                              const QHttpServerRequest& request) -> QHttpServerResponse {
+        RoomInfo room;
+        const Status check = authorizedRoom(idText, request, &room);
+        if (check != Status::Ok) return roomError(check);
+        Account me;
+        if (!authenticated(request, store, &me)) return roomError(Status::Unauthorized);
+        if (!roomSessions.isJoined(room, me.id, bearerDigest(request)))
+            return errorResponse("Not joined", Status::Conflict);
+        QByteArray peer;
+        if (!roomSessions.peerKey(room, me.id, bearerDigest(request), &peer))
+            return QHttpServerResponse(QJsonObject{{"status", "waiting_for_peer"}}, Status::Accepted);
+        return QHttpServerResponse(QJsonObject{{"status", "available"},
+            {"public_key_hex", QString::fromLatin1(peer.toHex())},
+            {"key_context", QString::fromUtf8(hyro::server::roomKeyContext(
+                room.id, room.creatorId, room.peerId, room.options))}});
+    });
+
+    http.route("/api/rooms/<arg>/close", QHttpServerRequest::Method::Post,
+               [authorizedRoom, roomError, &store, &rooms, &roomSessions](const QString& idText,
+                                              const QHttpServerRequest& request) -> QHttpServerResponse {
+        RoomInfo room;
+        const Status check = authorizedRoom(idText, request, &room);
+        if (check != Status::Ok) return roomError(check);
+        Account me;
+        if (!authenticated(request, store, &me)) return roomError(Status::Unauthorized);
+        const auto result = rooms.close(room.id, me.id);
+        if (result == hyro::server::RoomCloseResult::Failed)
+            return errorResponse("Database operation failed", Status::InternalServerError);
+        if (result == hyro::server::RoomCloseResult::NotFound)
+            return errorResponse("Room not found", Status::NotFound);
+        roomSessions.forget(room.id);
+        return QHttpServerResponse(QJsonObject{{"status", "closed"}});
     });
 
     // Development only: no TLS, no rate limiting yet; keep localhost binding.
@@ -316,6 +514,6 @@ int main(int argc, char* argv[]) {
         qCritical() << "Cannot bind to 127.0.0.1:8080:" << tcp.errorString();
         return 1;
     }
-    qInfo() << "HyroGrammServer: PostgreSQL connected, auth/contacts API on http://127.0.0.1:8080";
+    qInfo() << "HyroGrammServer: PostgreSQL connected, auth/contacts/rooms API on http://127.0.0.1:8080";
     return app.exec();
 }
