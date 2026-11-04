@@ -1,13 +1,15 @@
-# HyroGramm — этап 1
+# HyroGramm — этап 2: Camellia
 
 Курсовой проект по основам криптографии, оценка «отлично», вариант №6: **Camellia + RC6**.
 
-**Состояние:** стартовый каркас, не готовый мессенджер. Ни Camellia, ни RC6, ни Diffie–Hellman, ни брокер RabbitMQ пока не реализованы/не подключены.
+**Состояние:** Camellia реализована и протестирована (128/192/256 бит); RC6, Diffie–Hellman, RabbitMQ и полноценный мессенджер пока не реализованы. Клиент/сервер пока выполняют только проверку `/health`.
 
 ## Что находится внутри
 
-- `crypto/`: **исходные файлы без изменений** из переданной лабораторной по DES: `Byte` и `SymmetricContext` (7 режимов + 4 набивки). Это прототип для последующей доработки.
-- `tests/crypto_smoke.cpp`: тест режимов/набивок на 16-байтовом блоке. Используемый XOR-класс — **только тестовая заглушка**, не криптоалгоритм мессенджера.
+- `crypto/`: перенесённые `Byte` и `SymmetricContext` (7 режимов + 4 набивки), плюс **собственная Camellia** (`Camellia.h`, `Camellia.cpp`). Старые режимы/набивки потребуют аудита.
+- `tests/crypto_smoke.cpp`: базовая проверка режимов с тестовой XOR-заглушкой.
+- `tests/camellia_tests.cpp`: проверка Camellia (RFC 3713, OpenSSL-векторы, случайные блоки, интеграция с режимами).
+- `tools/camellia_demo.cpp`: вывод результатов известных тестовых векторов.
 - `server/main.cpp`: минимальный Qt HTTP-сервер с `GET /health` на `127.0.0.1:8080`.
 - `client/main.cpp`: минимальный интерфейс Qt Widgets с кнопкой проверки `/health`.
 - `docs/`: архитектура, спецификация API, матрица требований и риски безопасности.
@@ -35,8 +37,8 @@ ctest --test-dir build --output-on-failure
 Установить Qt 6 с модулями **Core, Network, Widgets, HttpServer, WebSockets, Sql** и подходящим для вашей сборки компилятором. Qt и C++ компилятор должны быть из совместимых комплектов (например, оба MSYS2 UCRT64).
 
 ```powershell
-cmake -S . -B build-qt -G "MinGW Makefiles" -DHYROGRAMM_BUILD_APPS=ON -DCMAKE_PREFIX_PATH="C:/path/to/Qt/6.x.x/mingw_64"
-cmake --build build-qt --parallel
+cmake -S . -B build -G "MinGW Makefiles" -DHYROGRAMM_BUILD_APPS=ON -DCMAKE_PREFIX_PATH="C:/msys64/ucrt64"
+cmake --build build --parallel
 ```
 
 Если Qt найден, запускаются `HyroGrammServer` и `HyroGrammClient` из каталога сборки. **Сначала сервер**, затем клиент и кнопка «Проверить соединение». Для Windows могут потребоваться DLL Qt в PATH или развёртывание `windeployqt`.
@@ -50,4 +52,14 @@ cmake --build build-qt --parallel
 - ISO 10126 в источнике использует `mt19937`; требуется криптостойкий источник случайности.
 - В `std::async` есть захват `this`; для отмены/прогресса и управления временем жизни нужна переработка.
 
-Подробнее: `docs/01_architecture.md`, `docs/02_requirements.md`, `docs/03_api.md`, `docs/04_security.md`.
+Подробнее: `docs/01_architecture.md`, `docs/02_requirements.md`, `docs/03_api.md`, `docs/04_security.md`, `docs/05_camellia.md`.
+
+## Camellia: запуск тестов и демонстрации
+
+```powershell
+ctest --test-dir build --output-on-failure
+.\build\hyro_camellia_tests.exe
+.\build\hyro_camellia_demo.exe
+```
+
+Примечание: блоковая Camellia полностью реализована, но клиент и сервер ещё не подключены к ней; пока они проверяют только `/health`. Серверная СУБД по выбранной архитектуре — **PostgreSQL 18**, локальная клиентская — **SQLite**.
