@@ -5,6 +5,8 @@
 #include <QByteArray>
 #include <QHash>
 #include <QJsonObject>
+#include <QString>
+#include <QUuid>
 
 namespace hyro::server {
 
@@ -29,6 +31,7 @@ private:
         QByteArray peerDigest;
         QByteArray creatorKey;
         QByteArray peerKey;
+        QString epoch = QUuid::createUuid().toString(QUuid::WithoutBraces); // unique across resets and restarts
     };
     QHash<qint64, State> states_;
 };

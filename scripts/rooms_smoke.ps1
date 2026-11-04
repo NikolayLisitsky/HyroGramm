@@ -42,12 +42,13 @@ ExpectStatus 400 { Post '/api/rooms' $alice @{contact_login=$bob.login;cipher='D
 $room = Post '/api/rooms' $alice $options
 $id = $room.room_id
 Check ($id -and $room.cipher -eq 'Camellia') 'Room creation failed'
-ExpectStatus 409 { Post '/api/rooms' $bob @{contact_login=$alice.login;cipher='RC6';mode='CTR';padding='Zeros'} }
+$second = Post '/api/rooms' $bob @{contact_login=$alice.login;cipher='RC6';mode='CTR';padding='Zeros'}
+Check ($second.room_id -ne $id) 'Separate room IDs expected for same contact pair'
 ExpectStatus 404 { Invoke-RestMethod "$base/api/rooms/$id" -Headers $outsider.headers }
 $inAlice = Invoke-RestMethod "$base/api/rooms" -Headers $alice.headers
 $inBob = Invoke-RestMethod "$base/api/rooms" -Headers $bob.headers
-Check ((@($inAlice.rooms).Count -eq 1) -and (@($inBob.rooms).Count -eq 1)) 'Bilateral room listing failed'
-Write-Host 'Room creation, visibility, duplicates, access control: PASS' -ForegroundColor Green
+Check ((@($inAlice.rooms).Count -eq 2) -and (@($inBob.rooms).Count -eq 2)) 'Bilateral multi-room listing failed'
+Write-Host 'Room creation, multi-room visibility, access control: PASS' -ForegroundColor Green
 
 ExpectStatus 409 { Post "/api/rooms/$id/dh/public-key" $alice @{public_key_hex=('00' * 384)} }
 Post "/api/rooms/$id/join" $alice @{} | Out-Null
@@ -68,16 +69,22 @@ Check ($seenB.public_key_hex -eq $pubA) 'Bob received wrong DH key'
 Check ($seenA.key_context -eq $seenB.key_context) 'Room contexts are not equal'
 Write-Host 'DH public-key relay and shared context: PASS' -ForegroundColor Green
 
+$beforeEpoch = (Invoke-RestMethod "$base/api/rooms/$id/session" -Headers $alice.headers).session.epoch
 Post "/api/rooms/$id/leave" $bob @{} | Out-Null
+$afterEpoch = (Invoke-RestMethod "$base/api/rooms/$id/session" -Headers $alice.headers).session.epoch
+Check ($beforeEpoch -ne $afterEpoch) 'DH session epoch must advance after leave'
 $reset = Invoke-RestMethod "$base/api/rooms/$id/dh/peer-key" -Headers $alice.headers
 Check ($reset.status -eq 'waiting_for_peer') 'Keys must be reset on leave'
 Post "/api/rooms/$id/close" $alice @{} | Out-Null
 ExpectStatus 404 { Invoke-RestMethod "$base/api/rooms/$id" -Headers $alice.headers }
+$otherOpen = Invoke-RestMethod "$base/api/rooms/$($second.room_id)" -Headers $alice.headers
+Check ($otherOpen.room_id -eq $second.room_id) 'Closing room 1 must not close room 2'
 Write-Host 'Leave resets DH keys, close removes room access: PASS' -ForegroundColor Green
 
 # Verify removing a contact also closes its active room.
 $newRoom = Post '/api/rooms' $bob @{contact_login=$alice.login;cipher='RC6';mode='CTR';padding='Zeros'}
 Invoke-RestMethod "$base/api/contacts/$($bob.id)" -Method Delete -Headers $alice.headers | Out-Null
 ExpectStatus 404 { Invoke-RestMethod "$base/api/rooms/$($newRoom.room_id)" -Headers $bob.headers }
+ExpectStatus 404 { Invoke-RestMethod "$base/api/rooms/$($second.room_id)" -Headers $bob.headers }
 Write-Host 'Contact deletion closes its room: PASS' -ForegroundColor Green
 Write-Host 'HyroGramm rooms smoke: ALL PASS' -ForegroundColor Green

@@ -1,0 +1,149 @@
+#pragma once
+
+#include "ApiClient.h"
+#include "ChatCrypto.h"
+
+#include <QHash>
+#include <QJsonObject>
+#include <QList>
+#include <QMainWindow>
+#include <QSet>
+#include <QSharedPointer>
+#include <QStringList>
+#include <QTimer>
+#include <QVector>
+
+class QCheckBox;
+class QComboBox;
+class QLabel;
+class QLineEdit;
+class QListWidget;
+class QPushButton;
+class QStackedWidget;
+class QTextBrowser;
+class QTextEdit;
+
+namespace hyro::client {
+
+class MainWindow final : public QMainWindow {
+public:
+    explicit MainWindow(QWidget* parent = nullptr);
+    ~MainWindow() override;
+
+private:
+    struct ChatLine {
+        QString who;
+        QString body;
+        QString timestamp;
+        bool outgoing = false;
+    };
+
+    // Previous DH generations remain available in this process so delayed
+    // ciphertext can be verified against the original session key.
+    struct PreviousKey {
+        QString epoch;
+        QSharedPointer<ChatCrypto> crypto;
+    };
+
+    struct PendingPacket {
+        int total = 0;
+        QString sender;
+        QVector<QByteArray> chunks;
+        QHash<int, QStringList> receipts;
+        qsizetype bytes = 0;
+    };
+
+    void buildUi();
+    void authenticate(bool registration);
+    void signedIn(const QString& token);
+    void logout();
+    void refreshAll();
+    void refreshContacts();
+    void refreshRequests();
+    void refreshRooms();
+    void searchUsers();
+    void sendContactRequest();
+    void actOnRequest(bool accept);
+    void createRoom();
+    void openRoom(const QJsonObject& room);
+    void closeRoom();
+    void resetRoomState();
+    void joinActiveRoom(quint64 version);
+    void publishOwnKey();
+    void checkSession();
+    void rotateLocalKeys(const QString& epoch);
+    void archiveActiveKey();
+    void discardUndecryptable();
+    void fetchPeerKey();
+    void pollFragments();
+    void receiveFragment(const QJsonObject& fragment);
+    void acknowledge(const QString& receipt);
+    void sendMessage();
+    void sendNextFragment();
+    void appendMessage(const QString& who, const QString& body, bool outgoing);
+    void renderMessage(const ChatLine& entry);
+    void renderRoomHistory();
+    void dropCachedRoom(const QString& id);
+    void notice(const QString& message, bool error = false);
+    [[nodiscard]] QString roomPath(const QString& suffix = {}) const;
+
+    ApiClient api_;
+    QSharedPointer<ChatCrypto> crypto_ = QSharedPointer<ChatCrypto>::create();
+    // A room remains joined while it is hidden. Keep its DH key in memory so
+    // the peer can send even when this room is not the current view.
+    QHash<QString, QSharedPointer<ChatCrypto>> roomCrypto_;
+    QHash<QString, QString> roomEpoch_;
+    QHash<QString, QList<PreviousKey>> previousRoomKeys_;
+    QHash<QString, QSet<QString>> undecryptablePackets_;
+    QSet<QString> publishedRoomKeys_;
+    QHash<QString, QList<ChatLine>> roomHistory_;
+    QHash<QString, QHash<QString, PendingPacket>> roomPackets_;
+    QHash<QString, QSet<QString>> roomCompleted_;
+    QTimer timer_;
+    QStackedWidget* pages_ = nullptr;
+    QLineEdit* loginInput_ = nullptr;
+    QLineEdit* passwordInput_ = nullptr;
+    QCheckBox* registration_ = nullptr;
+    QPushButton* authButton_ = nullptr;
+    QLabel* accountTitle_ = nullptr;
+    QLabel* statusLabel_ = nullptr;
+    QLabel* roomTitle_ = nullptr;
+    QLabel* keyStatus_ = nullptr;
+    QLineEdit* searchInput_ = nullptr;
+    QListWidget* searchResults_ = nullptr;
+    QListWidget* contactsList_ = nullptr;
+    QListWidget* incomingList_ = nullptr;
+    QListWidget* outgoingList_ = nullptr;
+    QListWidget* roomsList_ = nullptr;
+    QTextBrowser* chat_ = nullptr;
+    QTextEdit* compose_ = nullptr;
+    QPushButton* sendButton_ = nullptr;
+    QPushButton* closeButton_ = nullptr;
+    QPushButton* discardButton_ = nullptr;
+
+    QString myId_;
+    QString myLogin_;
+    QString roomId_;
+    QString peerId_;
+    QString roomCreator_;
+    QString roomPeer_;
+    QString sessionEpoch_;
+    RoomOptions options_;
+    quint64 roomVersion_ = 0;
+    quint64 accountVersion_ = 0;
+    bool pollBusy_ = false;
+    bool peerBusy_ = false;
+    bool sessionBusy_ = false;
+    bool joining_ = false;
+    bool keyPublishing_ = false;
+    bool leaving_ = false;
+    bool sending_ = false;
+    QList<QJsonObject> outbound_;
+    QString outboundText_;
+    int outboundIndex_ = 0;
+    int outboundRetries_ = 0;
+    QHash<QString, PendingPacket> packets_;
+    QSet<QString> completed_;
+};
+
+} // namespace hyro::client

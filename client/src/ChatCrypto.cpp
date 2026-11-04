@@ -1,0 +1,156 @@
+#include "ChatCrypto.h"
+
+#include <QCryptographicHash>
+#include <QUuid>
+
+#include <algorithm>
+#include <stdexcept>
+
+namespace hyro::client {
+namespace {
+constexpr qsizetype chunkBytes = 48 * 1024; // base64 envelope fits RabbitMQ's 70-KiB cap
+constexpr qsizetype maxTextBytes = 128 * 1024;
+
+crypto::Bytes bytes(const QByteArray& input) {
+    return crypto::Bytes(input.cbegin(), input.cend());
+}
+QByteArray toQt(const crypto::Bytes& input) {
+    return QByteArray(reinterpret_cast<const char*>(input.data()), qsizetype(input.size()));
+}
+
+crypto::MessageOptions messageOptions(const RoomOptions& options) {
+    crypto::MessageOptions result;
+    if (options.cipher == QStringLiteral("Camellia")) result.cipher = crypto::CipherId::Camellia;
+    else if (options.cipher == QStringLiteral("RC6")) result.cipher = crypto::CipherId::RC6;
+    else throw std::invalid_argument("Unknown room cipher");
+
+    if (options.mode == QStringLiteral("ECB")) result.mode = encryptionMethods::ECB;
+    else if (options.mode == QStringLiteral("CBC")) result.mode = encryptionMethods::CBC;
+    else if (options.mode == QStringLiteral("PCBC")) result.mode = encryptionMethods::PCBC;
+    else if (options.mode == QStringLiteral("CFB")) result.mode = encryptionMethods::CFB;
+    else if (options.mode == QStringLiteral("OFB")) result.mode = encryptionMethods::OFB;
+    else if (options.mode == QStringLiteral("CTR")) result.mode = encryptionMethods::CTR;
+    else if (options.mode == QStringLiteral("RandomDelta")) result.mode = encryptionMethods::Random_Delta;
+    else throw std::invalid_argument("Unknown room encryption mode");
+
+    if (options.padding == QStringLiteral("Zeros")) result.padding = paddingMethods::Zeros;
+    else if (options.padding == QStringLiteral("ANSI_X923")) result.padding = paddingMethods::ANSI_X_923;
+    else if (options.padding == QStringLiteral("PKCS7")) result.padding = paddingMethods::PKCS7;
+    else if (options.padding == QStringLiteral("ISO10126")) result.padding = paddingMethods::ISO_10126;
+    else throw std::invalid_argument("Unknown room padding");
+    return result;
+}
+
+bool sameOptions(const crypto::MessageOptions& a, const crypto::MessageOptions& b) {
+    return a.cipher == b.cipher && a.mode == b.mode && a.padding == b.padding;
+}
+}
+
+ChatCrypto::~ChatCrypto() { reset(); }
+
+void ChatCrypto::reset() noexcept {
+    std::fill(dh_.private_key.begin(), dh_.private_key.end(), 0);
+    std::fill(sessionKey_.begin(), sessionKey_.end(), 0);
+    dh_ = {};
+    sessionKey_.clear();
+    context_.fill('\0');
+    context_.clear();
+    peerFingerprint_.clear();
+}
+
+QString ChatCrypto::startExchange() {
+    reset();
+    dh_ = crypto::DiffieHellman::generate_key_pair();
+    if (dh_.public_key.size() != crypto::DiffieHellman::public_key_size)
+        throw std::runtime_error("DH generated unexpected public key size");
+    return QString::fromLatin1(toQt(dh_.public_key).toHex());
+}
+
+void ChatCrypto::finishExchange(const QString& peerHex, const QByteArray& keyContext,
+                                const QByteArray& expected) {
+    if (dh_.private_key.empty() || keyContext.isEmpty() || keyContext != expected)
+        throw std::runtime_error("No DH state or room context mismatch");
+    if (peerHex.size() != 768) throw std::runtime_error("Invalid DH public key size");
+    for (const QChar& ch : peerHex) {
+        const auto c = ch.unicode();
+        if (!((c >= '0' && c <= '9') || (c >= 'a' && c <= 'f') || (c >= 'A' && c <= 'F')))
+            throw std::runtime_error("Non-hex DH public key");
+    }
+    const QByteArray pub = QByteArray::fromHex(peerHex.toLatin1());
+    const auto peer = bytes(pub);
+    if (!crypto::DiffieHellman::validate_public_key(peer))
+        throw std::runtime_error("Invalid DH public key subgroup");
+    auto derived = crypto::DiffieHellman::derive_session_key(
+        dh_.private_key, dh_.public_key, peer, bytes(keyContext), 32);
+    std::fill(sessionKey_.begin(), sessionKey_.end(), 0);
+    sessionKey_ = std::move(derived);
+    context_ = keyContext;
+    peerFingerprint_ = QString::fromLatin1(
+        QCryptographicHash::hash(pub, QCryptographicHash::Sha256).toHex());
+}
+
+QByteArray ChatCrypto::sealText(const QString& text, const RoomOptions& options) const {
+    if (!ready()) throw std::runtime_error("Peer key not available yet");
+    const QByteArray plaintext = text.toUtf8();
+    if (plaintext.isEmpty() || plaintext.size() > maxTextBytes)
+        throw std::runtime_error("Message must be 1-131072 UTF-8 bytes");
+    return toQt(crypto::SecureMessage::seal(bytes(plaintext), sessionKey_,
+                                            messageOptions(options), bytes(context_)));
+}
+
+QString ChatCrypto::openText(const QByteArray& packet, const RoomOptions& options) const {
+    if (!ready() || packet.size() < 89 || packet.size() > 256 * 1024)
+        throw std::runtime_error("Invalid received encrypted packet");
+    const auto opened = crypto::SecureMessage::open(bytes(packet), sessionKey_, bytes(context_));
+    if (!sameOptions(opened.options, messageOptions(options)))
+        throw std::runtime_error("Cipher, mode or padding mismatch");
+    const QByteArray plaintext = toQt(opened.plaintext);
+    if (plaintext.isEmpty() || plaintext.size() > maxTextBytes ||
+        QString::fromUtf8(plaintext).toUtf8() != plaintext)
+        throw std::runtime_error("Plaintext is not valid UTF-8 text");
+    return QString::fromUtf8(plaintext);
+}
+
+QByteArray ChatCrypto::expectedContext(const QString& roomId,
+                                       const QString& creatorId, const QString& peerId,
+                                       const RoomOptions& options) {
+    bool okRoom = false, okA = false, okB = false;
+    const qlonglong room = roomId.toLongLong(&okRoom);
+    const qlonglong a = creatorId.toLongLong(&okA);
+    const qlonglong b = peerId.toLongLong(&okB);
+    if (!okRoom || !okA || !okB || room <= 0 || a <= 0 || b <= 0 || a == b)
+        throw std::invalid_argument("Invalid room identifiers");
+    (void)messageOptions(options);
+    return QByteArray("HyroGramm-room-v1|") + QByteArray::number(room) + '|'
+        + QByteArray::number(std::min(a,b)) + '|'
+        + QByteArray::number(std::max(a,b)) + '|'
+        + options.cipher.toUtf8() + '|' + options.mode.toUtf8() + '|'
+        + options.padding.toUtf8();
+}
+
+QList<QJsonObject> ChatCrypto::fragmentPacket(const QByteArray& packet,
+                                             const QString& packetId) {
+    if (packet.isEmpty() || packet.size() > 256 * 1024 || QUuid(packetId).isNull())
+        throw std::invalid_argument("Invalid encrypted packet or packet ID");
+    QList<QJsonObject> fragments;
+    const int total = int((packet.size() + chunkBytes - 1) / chunkBytes);
+    for (int i = 0; i < total; ++i) {
+        const QByteArray chunk = packet.mid(qsizetype(i) * chunkBytes, chunkBytes);
+        fragments.append(QJsonObject{{"packet_id", packetId}, {"index", i},
+                                     {"total", total},
+                                     {"ciphertext_base64", QString::fromLatin1(chunk.toBase64())}});
+    }
+    return fragments;
+}
+
+QByteArray ChatCrypto::decodeBase64Canonical(const QString& value, qsizetype maxBytes) {
+    const QByteArray encoded = value.toLatin1();
+    if (encoded.isEmpty() || encoded.size() > ((maxBytes + 2) / 3) * 4 ||
+        encoded.size() % 4 != 0)
+        return {};
+    const QByteArray data = QByteArray::fromBase64(encoded);
+    if (data.isEmpty() || data.size() > maxBytes || data.toBase64() != encoded) return {};
+    return data;
+}
+
+} // namespace hyro::client

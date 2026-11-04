@@ -25,13 +25,9 @@ RabbitRelay::RabbitRelay(Config config, QObject* parent)
     connect(&socket_, &QTcpSocket::connected, this, [this] {
         try {
             connection_ = std::make_unique<AMQP::Connection>(
-            static_cast<AMQP::ConnectionHandler*>(this),
-            AMQP::Login(
-                config_.username.toStdString(),
-                config_.password.toStdString()
-            ),
-            config_.vhost.toStdString()
-        );
+                static_cast<AMQP::ConnectionHandler*>(this),
+                AMQP::Login(config_.username.toStdString(), config_.password.toStdString()),
+                config_.vhost.toStdString());
         } catch (const std::exception& e) {
             lastError_ = QString::fromUtf8(e.what());
             scheduleReconnect();
@@ -121,7 +117,9 @@ void RabbitRelay::scheduleReconnect() {
         connection_.reset();
         incoming_.clear();
         deliveries_.clear(); // unacked messages will be redelivered by RabbitMQ
-        creating_.clear();
+        declaring_.clear();
+        declared_.clear();
+        subscribing_.clear();
         subscribed_.clear();
         socket_.abort();
         reconnectScheduled_ = false;
@@ -129,38 +127,54 @@ void RabbitRelay::scheduleReconnect() {
     });
 }
 
-bool RabbitRelay::ensureInbox(qint64 roomId, qint64 recipientId) {
+bool RabbitRelay::ensureInbox(qint64 roomId, qint64 recipientId, bool subscribe) {
     if (!ready() || roomId <= 0 || recipientId <= 0) return false;
     const QString name = queueName(roomId, recipientId);
-    if (subscribed_.contains(name)) return true;
-    if (creating_.contains(name)) return false;
-    creating_.insert(name);
     const std::string wire = name.toStdString();
-    channel_->declareQueue(wire, AMQP::durable)
-        .onSuccess([this, name, wire](const std::string&, uint32_t, uint32_t) {
-            if (!channel_) return;
-            channel_->consume(wire)
-                .onReceived([this, name](const AMQP::Message& m, uint64_t tag, bool) {
-                    receive(name, m, tag);
-                })
-                .onSuccess([this, name](const std::string_view&) {
-                    creating_.remove(name);
-                    subscribed_.insert(name);
-                })
-                .onError([this, name](const char* err) {
-                    creating_.remove(name);
-                    lastError_ = QString::fromUtf8(err);
-                });
+
+    if (!declared_.contains(name)) {
+        if (declaring_.contains(name)) return false;
+        declaring_.insert(name);
+        channel_->declareQueue(wire, AMQP::durable)
+            .onSuccess([this, name](const std::string&, uint32_t, uint32_t) {
+                declaring_.remove(name);
+                declared_.insert(name);
+                qInfo() << "RabbitMQ inbox declared" << name;
+            })
+            .onError([this, name](const char* err) {
+                declaring_.remove(name);
+                lastError_ = QString::fromUtf8(err);
+                qWarning() << "RabbitMQ could not declare inbox" << name << lastError_;
+            });
+        return false;
+    }
+
+    // A producer is never allowed to consume from the recipient's queue.
+    // The durable queue retains messages at the broker until the recipient
+    // actually fetches them. An offline recipient need not join the DH session.
+    if (!subscribe) return true;
+    if (subscribed_.contains(name)) return true;
+    if (subscribing_.contains(name)) return false;
+    subscribing_.insert(name);
+    channel_->consume(wire)
+        .onReceived([this, name](const AMQP::Message& m, uint64_t tag, bool) {
+            receive(name, m, tag);
+        })
+        .onSuccess([this, name](const std::string_view&) {
+            subscribing_.remove(name);
+            subscribed_.insert(name);
+            qInfo() << "RabbitMQ inbox consumer active" << name;
         })
         .onError([this, name](const char* err) {
-            creating_.remove(name);
+            subscribing_.remove(name);
             lastError_ = QString::fromUtf8(err);
+            qWarning() << "RabbitMQ could not subscribe to inbox" << name << lastError_;
         });
     return false;
 }
 
 bool RabbitRelay::publish(qint64 roomId, qint64 recipientId, const QByteArray& payload) {
-    if (!ready() || !subscribed_.contains(queueName(roomId, recipientId)) ||
+    if (!ready() || !declared_.contains(queueName(roomId, recipientId)) ||
         payload.isEmpty() || payload.size() > kMaxQueuedFragmentBytes) return false;
     AMQP::Envelope envelope(payload.constData(), static_cast<size_t>(payload.size()));
     envelope.setPersistent();
@@ -199,6 +213,8 @@ void RabbitRelay::receive(const QString& queue, const AMQP::Message& message,
     r.fragment = doc.object();
     r.deliveryTag = deliveryTag;
     deliveries_[queue].append(r);
+    qInfo() << "RabbitMQ fragment received by server" << queue
+            << "bytes" << bytes.size();
 }
 
 QJsonArray RabbitRelay::pending(qint64 roomId, qint64 recipientId, int limit) const {
@@ -232,7 +248,9 @@ bool RabbitRelay::acknowledge(qint64 roomId, qint64 recipientId,
 
 void RabbitRelay::purgeLocal(const QString& queue) {
     deliveries_.remove(queue);
-    creating_.remove(queue);
+    declaring_.remove(queue);
+    declared_.remove(queue);
+    subscribing_.remove(queue);
     subscribed_.remove(queue);
     if (ready()) channel_->removeQueue(queue.toStdString());
 }

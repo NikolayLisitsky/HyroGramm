@@ -39,9 +39,11 @@ public:
     bool ready() const;
     QString statusText() const;
 
-    // The first request asynchronously declares and subscribes to the inbox.
-    // The caller should retry while ensureInbox() returns false.
-    bool ensureInbox(qint64 roomId, qint64 recipientId);
+    // Publishing only declares the durable inbox. It MUST NOT start a consumer:
+    // ciphertext should remain queued at RabbitMQ while its recipient is absent.
+    // Fetching subscribes and makes deliveries visible in pending().
+    // Both operations are asynchronous; callers retry until this returns true.
+    bool ensureInbox(qint64 roomId, qint64 recipientId, bool subscribe = true);
     bool publish(qint64 roomId, qint64 recipientId, const QByteArray& envelope);
     QJsonArray pending(qint64 roomId, qint64 recipientId, int limit = 16) const;
     bool acknowledge(qint64 roomId, qint64 recipientId, const QString& receiptId);
@@ -74,7 +76,9 @@ private:
     std::unique_ptr<AMQP::Channel> channel_;
     QByteArray incoming_;
     QHash<QString, QList<Receipt>> deliveries_;
-    QSet<QString> creating_;
+    QSet<QString> declaring_;
+    QSet<QString> declared_;
+    QSet<QString> subscribing_;
     QSet<QString> subscribed_;
     QString lastError_;
     bool ready_ = false;

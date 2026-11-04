@@ -21,7 +21,10 @@ CREATE TABLE IF NOT EXISTS secret_rooms (
         (status = 'closed' AND closed_at IS NOT NULL))
 );
 
-CREATE UNIQUE INDEX IF NOT EXISTS secret_rooms_one_open_per_pair
+-- Stage 9: multiple independent rooms per accepted contact pair are allowed.
+-- DROP INDEX also migrates databases created by stage 7, 8 and 9 without altering room metadata.
+DROP INDEX IF EXISTS secret_rooms_one_open_per_pair;
+CREATE INDEX IF NOT EXISTS secret_rooms_pair_open_idx
     ON secret_rooms (LEAST(creator_id, peer_id), GREATEST(creator_id, peer_id))
     WHERE status = 'open';
 

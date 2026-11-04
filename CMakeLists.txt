@@ -1,5 +1,5 @@
 cmake_minimum_required(VERSION 3.24)
-project(HyroGramm VERSION 0.5.0 LANGUAGES CXX)
+project(HyroGramm VERSION 0.6.0 LANGUAGES CXX)
 
 set(CMAKE_CXX_STANDARD 20)
 set(CMAKE_CXX_STANDARD_REQUIRED ON)
@@ -128,9 +128,24 @@ if(HYROGRAMM_BUILD_APPS)
             add_test(NAME HyroRoomRulesTest COMMAND hyro_room_rules_tests)
         endif()
 
-        add_executable(HyroGrammClient WIN32 client/main.cpp)
+        add_executable(HyroGrammClient WIN32
+            client/main.cpp
+            client/src/ApiClient.cpp
+            client/src/ChatCrypto.cpp
+            client/src/MainWindow.cpp)
+        target_include_directories(HyroGrammClient PRIVATE client/include)
+        target_compile_definitions(HyroGrammClient PRIVATE NOMINMAX)
         target_link_libraries(HyroGrammClient PRIVATE
-            Qt6::Core Qt6::Widgets Qt6::Network)
+            Qt6::Core Qt6::Widgets Qt6::Network HyroCrypto)
+
+        if(HYROGRAMM_BUILD_TESTS AND BUILD_TESTING)
+            add_executable(hyro_chat_crypto_tests
+                client/tests/chat_crypto_tests.cpp
+                client/src/ChatCrypto.cpp)
+            target_include_directories(hyro_chat_crypto_tests PRIVATE client/include)
+            target_link_libraries(hyro_chat_crypto_tests PRIVATE Qt6::Core HyroCrypto)
+            add_test(NAME HyroChatCryptoTest COMMAND hyro_chat_crypto_tests)
+        endif()
     else()
         message(WARNING "Qt 6.8+ with Core, Network, Widgets, HttpServer, WebSockets, Sql not found. Only HyroCrypto/tests will be built. See README.md")
     endif()

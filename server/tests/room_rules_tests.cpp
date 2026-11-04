@@ -53,9 +53,26 @@ int main(int argc, char* argv[]) {
     assert(sessions.peerKey(r, 5, tokenA, &key) && key == second);
     assert(sessions.peerKey(r, 13, tokenB, &key) && key == first);
     assert(sessions.status(r, 5, tokenA).value("both_keys_published").toBool());
+    const QString epochBefore = sessions.status(r, 5, tokenA).value("epoch").toString();
+    assert(!epochBefore.isEmpty());
+
+    RoomInfo anotherRoom = r;
+    anotherRoom.id = 8;
+    anotherRoom.options = {"RC6", "PCBC", "Zeros"};
+    assert(sessions.join(anotherRoom, 5, tokenA) == RoomSessionResult::Done);
+    assert(sessions.publish(anotherRoom, 5, tokenA, first) == RoomSessionResult::Done);
+    assert(sessions.join(anotherRoom, 13, tokenB) == RoomSessionResult::Done);
+    assert(sessions.publish(anotherRoom, 13, tokenB, second) == RoomSessionResult::Done);
+    assert(sessions.peerKey(anotherRoom, 5, tokenA, &key) && key == second);
+
     assert(sessions.leave(r, 13, tokenB) == RoomSessionResult::Done);
     assert(!sessions.peerKey(r, 5, tokenA, &key));
+    const QString epochAfter = sessions.status(r, 5, tokenA).value("epoch").toString();
+    assert(epochAfter != epochBefore);
+    // Leaving one room must not invalidate another room for the same contact pair.
+    assert(sessions.peerKey(anotherRoom, 5, tokenA, &key) && key == second);
     assert(sessions.join(r, 13, tokenB) == RoomSessionResult::Done);
+    assert(sessions.status(r, 5, tokenA).value("epoch").toString() == epochAfter);
     assert(sessions.publish(r, 5, tokenA, first) == RoomSessionResult::Done);
     assert(sessions.publish(r, 13, tokenB, second) == RoomSessionResult::Done);
     // A different device does not inherit the previous device's joined session.

@@ -394,8 +394,6 @@ int main(int argc, char* argv[]) {
                 return QHttpServerResponse(hyro::server::roomInfoJson(info), Status::Created);
             case RoomCreateResult::NotContact:
                 return errorResponse("User is not an accepted contact", Status::Forbidden);
-            case RoomCreateResult::AlreadyOpen:
-                return errorResponse("An open room for these contacts already exists", Status::Conflict);
             case RoomCreateResult::Failed:
                 return errorResponse("Database operation failed", Status::InternalServerError);
         }
@@ -455,12 +453,22 @@ int main(int argc, char* argv[]) {
             {"session", roomSessions.status(room, me.id, bearerDigest(request))}});
     });
 
+    // Read-only DH epoch/status endpoint. A remaining participant sees epoch
+    // change after the other leaves, logs out, or replaces its login session.
+    http.route("/api/rooms/<arg>/session", QHttpServerRequest::Method::Get,
+               [authorizedRoom, roomError, &store, &roomSessions](const QString& idText,
+                                             const QHttpServerRequest& request) -> QHttpServerResponse {
+        RoomInfo room;
+        const Status check = authorizedRoom(idText, request, &room);
+        if (check != Status::Ok) return roomError(check);
+        Account me;
+        if (!authenticated(request, store, &me)) return roomError(Status::Unauthorized);
+        return QHttpServerResponse(QJsonObject{
+            {"session", roomSessions.status(room, me.id, bearerDigest(request))}});
+    });
+
     http.route("/api/rooms/<arg>/leave", QHttpServerRequest::Method::Post,
-               [authorizedRoom, roomError, &store, &roomSessions
-#ifdef HYROGRAMM_ENABLE_RABBITMQ
-                   , &broker
-#endif
-               ](const QString& idText,
+               [authorizedRoom, roomError, &store, &roomSessions](const QString& idText,
                                               const QHttpServerRequest& request) -> QHttpServerResponse {
         RoomInfo room;
         const Status check = authorizedRoom(idText, request, &room);
@@ -469,10 +477,9 @@ int main(int argc, char* argv[]) {
         if (!authenticated(request, store, &me)) return roomError(Status::Unauthorized);
         if (roomSessions.leave(room, me.id, bearerDigest(request)) != RoomSessionResult::Done)
             return errorResponse("Not joined", Status::Conflict);
-#ifdef HYROGRAMM_ENABLE_RABBITMQ
-        // Old queued packets cannot be decrypted after DH key rotation.
-        if (broker) broker->dropRoom(room.id, room.creatorId, room.peerId);
-#endif
+        // Do not purge pending ciphertext on leave. It may belong to an older
+        // DH epoch; clients with an archived decryption key can retrieve it.
+        // Room close and contact deletion still purge their queues.
         return QHttpServerResponse(QJsonObject{{"status", "left"}});
     });
 
@@ -522,9 +529,12 @@ int main(int argc, char* argv[]) {
         if (!roomSessions.isJoined(room, me.id, bearerDigest(request)))
             return errorResponse("Not joined", Status::Conflict);
         QByteArray peer;
+        const QString epoch = roomSessions.status(room, me.id, bearerDigest(request))
+                                  .value("epoch").toString();
         if (!roomSessions.peerKey(room, me.id, bearerDigest(request), &peer))
-            return QHttpServerResponse(QJsonObject{{"status", "waiting_for_peer"}}, Status::Accepted);
-        return QHttpServerResponse(QJsonObject{{"status", "available"},
+            return QHttpServerResponse(QJsonObject{{"status", "waiting_for_peer"},
+                                                 {"epoch", epoch}}, Status::Accepted);
+        return QHttpServerResponse(QJsonObject{{"status", "available"}, {"epoch", epoch},
             {"public_key_hex", QString::fromLatin1(peer.toHex())},
             {"key_context", QString::fromUtf8(hyro::server::roomKeyContext(
                 room.id, room.creatorId, room.peerId, room.options))}});
@@ -551,7 +561,7 @@ int main(int argc, char* argv[]) {
         if (!hyro::server::decodeFragmentInput(request.body(), &fragment))
             return errorResponse("Invalid packet_id, index, total or ciphertext_base64", Status::BadRequest);
         const qint64 recipient = me.id == room.creatorId ? room.peerId : room.creatorId;
-        if (!broker->ensureInbox(room.id, recipient))
+        if (!broker->ensureInbox(room.id, recipient, false))
             return QHttpServerResponse(QJsonObject{{"status", "queue_initializing"}}, Status::Accepted);
         const QByteArray serialized = hyro::server::makeFragmentEnvelope(fragment, me.id);
         if (!broker->publish(room.id, recipient, serialized))
@@ -572,7 +582,7 @@ int main(int argc, char* argv[]) {
             return errorResponse("Join room before receiving", Status::Conflict);
         if (!broker || !broker->ready())
             return errorResponse("RabbitMQ unavailable", Status::ServiceUnavailable);
-        if (!broker->ensureInbox(room.id, me.id))
+        if (!broker->ensureInbox(room.id, me.id, true))
             return QHttpServerResponse(QJsonObject{{"status", "queue_initializing"},
                                                  {"fragments", QJsonArray{}}}, Status::Accepted);
         return QHttpServerResponse(QJsonObject{{"status", "ok"},

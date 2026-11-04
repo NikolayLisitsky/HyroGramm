@@ -16,7 +16,7 @@ struct RoomInfo {
     RoomOptions options;
 };
 
-enum class RoomCreateResult { Created, NotContact, AlreadyOpen, Failed };
+enum class RoomCreateResult { Created, NotContact, Failed };
 enum class RoomLookupResult { Found, NotFound, Failed };
 enum class RoomCloseResult { Closed, NotFound, Failed };
 

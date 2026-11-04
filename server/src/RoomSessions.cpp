@@ -27,6 +27,7 @@ RoomSessionResult RoomSessions::join(const RoomInfo& room, qint64 userId,
         // other participant's already published DH public key.
         if (!joined.isEmpty()) {
             resetKeys(state.creatorKey, state.peerKey);
+            state.epoch = QUuid::createUuid().toString(QUuid::WithoutBraces);
         }
         joined = tokenDigest;
     }
@@ -44,6 +45,7 @@ RoomSessionResult RoomSessions::leave(const RoomInfo& room, qint64 userId,
         return RoomSessionResult::NotJoined;
     wipe(joined);
     resetKeys(s.creatorKey, s.peerKey);
+    s.epoch = QUuid::createUuid().toString(QUuid::WithoutBraces);
     if (s.creatorDigest.isEmpty() && s.peerDigest.isEmpty()) states_.erase(it);
     return RoomSessionResult::Done;
 }
@@ -89,7 +91,8 @@ QJsonObject RoomSessions::status(const RoomInfo& room, qint64 userId,
     const bool ready = creator && peer && !it->creatorKey.isEmpty() && !it->peerKey.isEmpty();
     return {{"joined", isJoined(room, userId, tokenDigest)},
             {"both_joined", creator && peer},
-            {"both_keys_published", ready}};
+            {"both_keys_published", ready},
+            {"epoch", valid ? it->epoch : QStringLiteral("0")}};
 }
 
 void RoomSessions::forget(qint64 roomId) {
@@ -108,7 +111,10 @@ void RoomSessions::forgetToken(const QByteArray& tokenDigest) {
         bool changed = false;
         if (s.creatorDigest == tokenDigest) { wipe(s.creatorDigest); changed = true; }
         if (s.peerDigest == tokenDigest) { wipe(s.peerDigest); changed = true; }
-        if (changed) resetKeys(s.creatorKey, s.peerKey);
+        if (changed) {
+            resetKeys(s.creatorKey, s.peerKey);
+            s.epoch = QUuid::createUuid().toString(QUuid::WithoutBraces);
+        }
         if (s.creatorDigest.isEmpty() && s.peerDigest.isEmpty()) it = states_.erase(it);
         else ++it;
     }

@@ -1,0 +1,1024 @@
+#include "MainWindow.h"
+
+#include <QCheckBox>
+#include <QComboBox>
+#include <QDateTime>
+#include <QDialog>
+#include <QFormLayout>
+#include <QHBoxLayout>
+#include <QJsonArray>
+#include <QJsonDocument>
+#include <QLabel>
+#include <QLineEdit>
+#include <QListWidget>
+#include <QMessageBox>
+#include <QPushButton>
+#include <QScrollBar>
+#include <QSignalBlocker>
+#include <QSplitter>
+#include <QStackedWidget>
+#include <QTabWidget>
+#include <QTextBrowser>
+#include <QTextEdit>
+#include <QTimer>
+#include <QUuid>
+#include <QUrl>
+#include <QVBoxLayout>
+#include <QWidget>
+
+#include <algorithm>
+#include <exception>
+#include <utility>
+
+namespace hyro::client {
+namespace {
+QString idFrom(const QJsonObject& o, const char* key) {
+    return o.value(QLatin1String(key)).toString();
+}
+QJsonObject decodeItem(const QListWidgetItem* item) {
+    return item ? QJsonDocument::fromJson(item->data(Qt::UserRole).toByteArray()).object() : QJsonObject{};
+}
+void addJsonItem(QListWidget* list, const QString& label, const QJsonObject& obj) {
+    auto* item = new QListWidgetItem(label, list);
+    item->setData(Qt::UserRole, QJsonDocument(obj).toJson(QJsonDocument::Compact));
+}
+QString clip(const QString& s, int length = 130) {
+    return s.size() > length ? s.left(length) + QStringLiteral("…") : s;
+}
+}
+
+MainWindow::MainWindow(QWidget* parent) : QMainWindow(parent), api_(this) {
+    buildUi();
+    timer_.setInterval(1400);
+    connect(&timer_, &QTimer::timeout, this, [this] {
+        if (!roomId_.isEmpty() && !joining_ && !leaving_) checkSession();
+    });
+    timer_.start();
+}
+
+MainWindow::~MainWindow() {
+    timer_.stop();
+    api_.clearToken();
+    crypto_->reset();
+}
+
+void MainWindow::buildUi() {
+    setWindowTitle(QStringLiteral("HyroGramm • localhost prototype"));
+    resize(1160, 760);
+    setMinimumSize(880, 560);
+    setStyleSheet(QStringLiteral(R"(
+        QMainWindow, QWidget { background: #101722; color: #edf3fa; font-size: 13px; }
+        QLabel#brand { font-size: 29px; font-weight: 800; color: #8ab8ff; }
+        QLabel#pageTitle { font-size: 19px; font-weight: 700; }
+        QLineEdit, QTextEdit, QTextBrowser, QListWidget, QComboBox {
+            background: #172434; border: 1px solid #2c4057; border-radius: 8px;
+            padding: 8px; color: #edf3fa; selection-background-color: #3867a3;
+        }
+        QListWidget::item { padding: 9px; }
+        QListWidget::item:selected { background: #244667; border-radius: 5px; }
+        QPushButton { background: #2f68aa; color: white; border: none; border-radius: 8px;
+                      padding: 9px 13px; font-weight: 600; }
+        QPushButton:hover { background: #3a7cc8; }
+        QPushButton:disabled { background: #344354; color: #8190a4; }
+        QTabWidget::pane { border: 1px solid #2a3c51; border-radius: 8px; }
+        QTabBar::tab { background: #172434; padding: 9px; color: #b9c9da; }
+        QTabBar::tab:selected { background: #244667; color: white; }
+        QSplitter::handle { background: #233449; }
+    )"));
+
+    pages_ = new QStackedWidget(this);
+    setCentralWidget(pages_);
+
+    auto* authPage = new QWidget;
+    auto* authOuter = new QVBoxLayout(authPage);
+    authOuter->setContentsMargins(80, 40, 80, 45);
+    authOuter->addStretch();
+    auto* brand = new QLabel(QStringLiteral("HyroGramm"));
+    brand->setObjectName(QStringLiteral("brand"));
+    brand->setAlignment(Qt::AlignCenter);
+    authOuter->addWidget(brand);
+    auto* subtitle = new QLabel(QStringLiteral("Учебный защищённый мессенджер • локальный сервер"));
+    subtitle->setAlignment(Qt::AlignCenter);
+    authOuter->addWidget(subtitle);
+    authOuter->addSpacing(25);
+    auto* authForm = new QWidget;
+    authForm->setMaximumWidth(380);
+    auto* form = new QVBoxLayout(authForm);
+    form->setSpacing(12);
+    loginInput_ = new QLineEdit;
+    loginInput_->setPlaceholderText(QStringLiteral("Логин (латиница, строчные буквы)"));
+    passwordInput_ = new QLineEdit;
+    passwordInput_->setEchoMode(QLineEdit::Password);
+    passwordInput_->setPlaceholderText(QStringLiteral("Пароль (минимум 10 символов)"));
+    registration_ = new QCheckBox(QStringLiteral("Создать новый аккаунт"));
+    authButton_ = new QPushButton(QStringLiteral("Войти"));
+    form->addWidget(loginInput_);
+    form->addWidget(passwordInput_);
+    form->addWidget(registration_);
+    form->addWidget(authButton_);
+    authOuter->addWidget(authForm, 0, Qt::AlignHCenter);
+    auto* authWarning = new QLabel(QStringLiteral(
+        "Только localhost. DH пока без проверки подлинности собеседника; не используйте для реальных секретов."));
+    authWarning->setWordWrap(true);
+    authWarning->setAlignment(Qt::AlignCenter);
+    authOuter->addSpacing(20);
+    authOuter->addWidget(authWarning);
+    authOuter->addStretch();
+    pages_->addWidget(authPage);
+
+    connect(registration_, &QCheckBox::toggled, this, [this](bool yes) {
+        authButton_->setText(yes ? QStringLiteral("Зарегистрироваться и войти")
+                                 : QStringLiteral("Войти"));
+    });
+    connect(authButton_, &QPushButton::clicked, this, [this] {
+        authenticate(registration_->isChecked());
+    });
+    connect(passwordInput_, &QLineEdit::returnPressed, this, [this] {
+        authenticate(registration_->isChecked());
+    });
+
+    auto* dashboard = new QWidget;
+    auto* dashLayout = new QVBoxLayout(dashboard);
+    dashLayout->setContentsMargins(14, 12, 14, 10);
+    auto* top = new QHBoxLayout;
+    accountTitle_ = new QLabel(QStringLiteral("HyroGramm"));
+    accountTitle_->setObjectName(QStringLiteral("pageTitle"));
+    auto* refresh = new QPushButton(QStringLiteral("Обновить"));
+    auto* logoutButton = new QPushButton(QStringLiteral("Выход"));
+    top->addWidget(accountTitle_, 1);
+    top->addWidget(refresh);
+    top->addWidget(logoutButton);
+    dashLayout->addLayout(top);
+    connect(refresh, &QPushButton::clicked, this, &MainWindow::refreshAll);
+    connect(logoutButton, &QPushButton::clicked, this, &MainWindow::logout);
+
+    auto* splitter = new QSplitter(Qt::Horizontal);
+    auto* sidebar = new QTabWidget;
+    sidebar->setMinimumWidth(290);
+    sidebar->setMaximumWidth(415);
+
+    auto* contactsTab = new QWidget;
+    auto* contactsLayout = new QVBoxLayout(contactsTab);
+    contactsLayout->addWidget(new QLabel(QStringLiteral("Мои контакты")));
+    contactsList_ = new QListWidget;
+    contactsLayout->addWidget(contactsList_, 1);
+    contactsLayout->addWidget(new QLabel(QStringLiteral("Поиск пользователей")));
+    searchInput_ = new QLineEdit;
+    searchInput_->setPlaceholderText(QStringLiteral("От 2 строчных латинских букв"));
+    auto* searchButton = new QPushButton(QStringLiteral("Найти"));
+    searchResults_ = new QListWidget;
+    searchResults_->setMaximumHeight(130);
+    auto* addButton = new QPushButton(QStringLiteral("Отправить заявку выбранному"));
+    contactsLayout->addWidget(searchInput_);
+    contactsLayout->addWidget(searchButton);
+    contactsLayout->addWidget(searchResults_);
+    contactsLayout->addWidget(addButton);
+    sidebar->addTab(contactsTab, QStringLiteral("Контакты"));
+    connect(searchButton, &QPushButton::clicked, this, &MainWindow::searchUsers);
+    connect(searchInput_, &QLineEdit::returnPressed, this, &MainWindow::searchUsers);
+    connect(addButton, &QPushButton::clicked, this, &MainWindow::sendContactRequest);
+
+    auto* requestsTab = new QWidget;
+    auto* requestsLayout = new QVBoxLayout(requestsTab);
+    requestsLayout->addWidget(new QLabel(QStringLiteral("Входящие заявки")));
+    incomingList_ = new QListWidget;
+    requestsLayout->addWidget(incomingList_, 1);
+    auto* acceptButton = new QPushButton(QStringLiteral("Принять"));
+    auto* rejectButton = new QPushButton(QStringLiteral("Отклонить"));
+    requestsLayout->addWidget(acceptButton);
+    requestsLayout->addWidget(rejectButton);
+    requestsLayout->addWidget(new QLabel(QStringLiteral("Исходящие заявки")));
+    outgoingList_ = new QListWidget;
+    requestsLayout->addWidget(outgoingList_, 1);
+    sidebar->addTab(requestsTab, QStringLiteral("Заявки"));
+    connect(acceptButton, &QPushButton::clicked, this, [this]{ actOnRequest(true); });
+    connect(rejectButton, &QPushButton::clicked, this, [this]{ actOnRequest(false); });
+
+    auto* roomsTab = new QWidget;
+    auto* roomsLayout = new QVBoxLayout(roomsTab);
+    roomsLayout->addWidget(new QLabel(QStringLiteral("Секретные комнаты")));
+    roomsList_ = new QListWidget;
+    auto* newRoom = new QPushButton(QStringLiteral("+ Создать комнату"));
+    roomsLayout->addWidget(roomsList_, 1);
+    roomsLayout->addWidget(newRoom);
+    sidebar->addTab(roomsTab, QStringLiteral("Комнаты"));
+    connect(newRoom, &QPushButton::clicked, this, &MainWindow::createRoom);
+    connect(roomsList_, &QListWidget::itemClicked, this, [this](QListWidgetItem* item) {
+        openRoom(decodeItem(item));
+    });
+
+    splitter->addWidget(sidebar);
+    auto* right = new QWidget;
+    auto* rightLayout = new QVBoxLayout(right);
+    rightLayout->setSpacing(10);
+    auto* roomHeader = new QHBoxLayout;
+    roomTitle_ = new QLabel(QStringLiteral("Выберите комнату"));
+    roomTitle_->setObjectName(QStringLiteral("pageTitle"));
+    discardButton_ = new QPushButton(QStringLiteral("Удалить недоступные"));
+    discardButton_->setToolTip(QStringLiteral(
+        "Только вручную: удаляет из очереди пакеты, для которых не удалось проверить HMAC. "
+        "Это необратимо, если ключ от прежнего сеанса уже утрачен."));
+    discardButton_->setEnabled(false);
+    closeButton_ = new QPushButton(QStringLiteral("Закрыть комнату"));
+    closeButton_->setToolTip(QStringLiteral(
+        "Закрывает комнату для обоих участников. Для обычного переключения "
+        "просто выберите другой чат слева."));
+    roomHeader->addWidget(roomTitle_, 1);
+    roomHeader->addWidget(discardButton_);
+    roomHeader->addWidget(closeButton_);
+    rightLayout->addLayout(roomHeader);
+    connect(closeButton_, &QPushButton::clicked, this, [this]{ closeRoom(); });
+    connect(discardButton_, &QPushButton::clicked, this, &MainWindow::discardUndecryptable);
+    keyStatus_ = new QLabel(QStringLiteral("Выберите комнату, чтобы подключиться."));
+    keyStatus_->setWordWrap(true);
+    rightLayout->addWidget(keyStatus_);
+    auto* caution = new QLabel(QStringLiteral(
+        "⚠ DH-ключ собеседника не аутентифицирован. Демо исключительно для localhost."));
+    caution->setWordWrap(true);
+    caution->setStyleSheet(QStringLiteral("color: #ffcf85; font-weight: 600;"));
+    rightLayout->addWidget(caution);
+    chat_ = new QTextBrowser;
+    chat_->setOpenExternalLinks(false);
+    rightLayout->addWidget(chat_, 1);
+    compose_ = new QTextEdit;
+    compose_->setPlaceholderText(QStringLiteral("Введите сообщение…"));
+    compose_->setMaximumHeight(100);
+    auto* composeRow = new QHBoxLayout;
+    sendButton_ = new QPushButton(QStringLiteral("Отправить"));
+    composeRow->addWidget(compose_, 1);
+    composeRow->addWidget(sendButton_);
+    rightLayout->addLayout(composeRow);
+    connect(sendButton_, &QPushButton::clicked, this, &MainWindow::sendMessage);
+    splitter->addWidget(right);
+    splitter->setStretchFactor(0, 0);
+    splitter->setStretchFactor(1, 1);
+    dashLayout->addWidget(splitter, 1);
+    statusLabel_ = new QLabel(QStringLiteral("Сервер: http://127.0.0.1:8080"));
+    statusLabel_->setWordWrap(true);
+    dashLayout->addWidget(statusLabel_);
+    pages_->addWidget(dashboard);
+    sendButton_->setEnabled(false);
+    compose_->setEnabled(true);
+    closeButton_->setEnabled(false);
+}
+
+void MainWindow::notice(const QString& message, bool error) {
+    if (statusLabel_) {
+        statusLabel_->setText(clip(message, 240));
+        statusLabel_->setStyleSheet(error ? QStringLiteral("color: #ff9292;")
+                                          : QStringLiteral("color: #a4c4ea;"));
+    }
+}
+
+void MainWindow::authenticate(bool registration) {
+    const QString login = loginInput_->text().trimmed();
+    QString password = passwordInput_->text();
+    if (login.size() < 3 || password.toUtf8().size() < 10) {
+        QMessageBox::warning(this, QStringLiteral("Проверьте данные"),
+                             QStringLiteral("Логин: от 3 символов; пароль: от 10 UTF-8 байт."));
+        return;
+    }
+    authButton_->setEnabled(false);
+    const auto logIn = [this, login](const QString& pass) {
+        api_.post(QStringLiteral("/api/auth/login"),
+                  QJsonObject{{"login", login}, {"password", pass}},
+                  [this](const ApiResponse& response) {
+            authButton_->setEnabled(true);
+            passwordInput_->clear();
+            if (!response.ok()) {
+                QMessageBox::warning(this, QStringLiteral("Ошибка входа"), response.error);
+                return;
+            }
+            const QString token = idFrom(response.data, "token");
+            if (token.isEmpty()) {
+                QMessageBox::warning(this, QStringLiteral("Ошибка"), QStringLiteral("Сервер не вернул токен."));
+                return;
+            }
+            signedIn(token);
+        });
+    };
+    if (registration) {
+        api_.post(QStringLiteral("/api/auth/register"),
+                  QJsonObject{{"login", login}, {"password", password}},
+                  [this, logIn, password](const ApiResponse& response) mutable {
+            if (!response.ok()) {
+                authButton_->setEnabled(true);
+                passwordInput_->clear();
+                QMessageBox::warning(this, QStringLiteral("Ошибка регистрации"), response.error);
+            } else {
+                logIn(password);
+            }
+            password.fill(QChar(u'\0'));
+        });
+    } else {
+        logIn(password);
+    }
+    password.fill(QChar(u'\0'));
+}
+
+void MainWindow::signedIn(const QString& token) {
+    api_.setToken(token);
+    const quint64 version = ++accountVersion_;
+    api_.get(QStringLiteral("/api/auth/me"), [this, version](const ApiResponse& result) {
+        if (version != accountVersion_) return;
+        if (!result.ok()) {
+            api_.clearToken();
+            QMessageBox::warning(this, QStringLiteral("Сессия"), result.error);
+            return;
+        }
+        myId_ = idFrom(result.data, "id");
+        myLogin_ = idFrom(result.data, "login");
+        if (myId_.isEmpty()) { api_.clearToken(); return; }
+        accountTitle_->setText(QStringLiteral("HyroGramm  •  @") + myLogin_);
+        pages_->setCurrentIndex(1);
+        notice(QStringLiteral("Вы вошли как @%1. Для переписки откройте комнату.").arg(myLogin_));
+        refreshAll();
+    });
+}
+
+void MainWindow::logout() {
+    ++accountVersion_;
+    resetRoomState();
+    // Logging out invalidates the bearer token and its server DH sessions.
+    // Local plaintext history and keys are scoped to this login only.
+    roomCrypto_.clear();
+    roomEpoch_.clear();
+    previousRoomKeys_.clear();
+    undecryptablePackets_.clear();
+    publishedRoomKeys_.clear();
+    roomHistory_.clear();
+    roomPackets_.clear();
+    roomCompleted_.clear();
+    api_.post(QStringLiteral("/api/auth/logout"), {}, [](const ApiResponse&){});
+    api_.clearToken();
+    myId_.clear();
+    myLogin_.clear();
+    pages_->setCurrentIndex(0);
+    passwordInput_->clear();
+    contactsList_->clear();
+    roomsList_->clear();
+    incomingList_->clear();
+    outgoingList_->clear();
+}
+
+void MainWindow::refreshAll() {
+    if (!api_.authenticated()) return;
+    refreshContacts();
+    refreshRequests();
+    refreshRooms();
+}
+
+void MainWindow::refreshContacts() {
+    const quint64 version = accountVersion_;
+    api_.get(QStringLiteral("/api/contacts"), [this, version](const ApiResponse& response) {
+        if (version != accountVersion_) return;
+        if (!response.ok()) { notice(response.error, true); return; }
+        contactsList_->clear();
+        for (const auto& value : response.data.value(QStringLiteral("contacts")).toArray()) {
+            const auto obj = value.toObject();
+            addJsonItem(contactsList_, QStringLiteral("@") + idFrom(obj, "login"), obj);
+        }
+    });
+}
+
+void MainWindow::refreshRequests() {
+    const quint64 version = accountVersion_;
+    api_.get(QStringLiteral("/api/contacts/requests"), [this, version](const ApiResponse& response) {
+        if (version != accountVersion_) return;
+        if (!response.ok()) { notice(response.error, true); return; }
+        incomingList_->clear();
+        outgoingList_->clear();
+        for (const auto& item : response.data.value(QStringLiteral("incoming")).toArray()) {
+            const auto obj = item.toObject();
+            addJsonItem(incomingList_, QStringLiteral("@") + idFrom(obj, "login"), obj);
+        }
+        for (const auto& item : response.data.value(QStringLiteral("outgoing")).toArray()) {
+            const auto obj = item.toObject();
+            addJsonItem(outgoingList_, QStringLiteral("@") + idFrom(obj, "login"), obj);
+        }
+    });
+}
+
+void MainWindow::refreshRooms() {
+    const quint64 version = accountVersion_;
+    api_.get(QStringLiteral("/api/rooms"), [this, version](const ApiResponse& response) {
+        if (version != accountVersion_) return;
+        if (!response.ok()) { notice(response.error, true); return; }
+        const QString selectedRoom = idFrom(decodeItem(roomsList_->currentItem()), "room_id");
+        const QSignalBlocker blocker(roomsList_);
+        roomsList_->clear();
+        bool foundActive = false;
+        int row = 0, activeRow = -1;
+        for (const auto& value : response.data.value(QStringLiteral("rooms")).toArray()) {
+            const auto o = value.toObject();
+            const QString id = idFrom(o, "room_id");
+            const QString peer = idFrom(o, "creator_id") == myId_
+                ? idFrom(o, "peer_id") : idFrom(o, "creator_id");
+            addJsonItem(roomsList_, QStringLiteral("#%1 · %2/%3 · ID %4")
+                            .arg(id, idFrom(o,"cipher"), idFrom(o,"mode"), peer), o);
+            if (id == roomId_) foundActive = true;
+            if (id == (roomId_.isEmpty() ? selectedRoom : roomId_)) activeRow = row;
+            ++row;
+        }
+        if (!roomId_.isEmpty() && !foundActive) {
+            resetRoomState();
+            notice(QStringLiteral("Комната закрыта или контакт удалён."), true);
+        }
+        if (activeRow >= 0 && activeRow < roomsList_->count())
+            roomsList_->setCurrentRow(activeRow);
+    });
+}
+
+void MainWindow::searchUsers() {
+    const QString prefix = searchInput_->text().trimmed();
+    if (prefix.size() < 2 || prefix.size() > 32 ||
+        !std::all_of(prefix.cbegin(), prefix.cend(), [](QChar c) {
+            return c.unicode() >= 0x61 && c.unicode() <= 0x7a;
+        })) {
+        notice(QStringLiteral("Для поиска введите 2–32 строчные латинские буквы."), true);
+        return;
+    }
+    api_.get(QStringLiteral("/api/users/search?prefix=")
+             + QString::fromLatin1(QUrl::toPercentEncoding(prefix)),
+             [this](const ApiResponse& response) {
+        if (!response.ok()) { notice(response.error, true); return; }
+        searchResults_->clear();
+        for (const auto& value : response.data.value(QStringLiteral("users")).toArray()) {
+            const auto obj = value.toObject();
+            addJsonItem(searchResults_, QStringLiteral("@") + idFrom(obj, "login"), obj);
+        }
+        notice(QStringLiteral("Результатов: %1").arg(searchResults_->count()));
+    });
+}
+
+void MainWindow::sendContactRequest() {
+    const auto user = decodeItem(searchResults_->currentItem());
+    const QString target = idFrom(user, "login");
+    if (target.isEmpty()) { notice(QStringLiteral("Выберите пользователя из поиска."), true); return; }
+    api_.post(QStringLiteral("/api/contacts/requests"), QJsonObject{{"login", target}},
+              [this](const ApiResponse& result) {
+        notice(result.ok() ? QStringLiteral("Заявка отправлена.") : result.error, !result.ok());
+        if (result.ok()) refreshRequests();
+    });
+}
+
+void MainWindow::actOnRequest(bool accept) {
+    const QString id = idFrom(decodeItem(incomingList_->currentItem()), "request_id");
+    if (id.isEmpty()) { notice(QStringLiteral("Выберите входящую заявку."), true); return; }
+    api_.post(QStringLiteral("/api/contacts/requests/") + id
+                  + (accept ? QStringLiteral("/accept") : QStringLiteral("/reject")), {},
+              [this](const ApiResponse& response) {
+        notice(response.ok() ? QStringLiteral("Заявка обработана.") : response.error, !response.ok());
+        if (response.ok()) { refreshRequests(); refreshContacts(); }
+    });
+}
+
+void MainWindow::createRoom() {
+    if (contactsList_->count() == 0) {
+        notice(QStringLiteral("Сначала добавьте хотя бы один подтверждённый контакт."), true);
+        return;
+    }
+    QDialog dialog(this);
+    dialog.setWindowTitle(QStringLiteral("Новая секретная комната"));
+    QFormLayout layout(&dialog);
+    QComboBox contact, cipher, mode, padding;
+    for (int i=0;i<contactsList_->count();++i) {
+        const auto obj = decodeItem(contactsList_->item(i));
+        const QString login = idFrom(obj, "login");
+        contact.addItem(QStringLiteral("@") + login, login);
+    }
+    cipher.addItems({QStringLiteral("Camellia"), QStringLiteral("RC6")});
+    mode.addItems({QStringLiteral("CBC"),QStringLiteral("CTR"),QStringLiteral("CFB"),
+                   QStringLiteral("OFB"),QStringLiteral("PCBC"),QStringLiteral("ECB"),
+                   QStringLiteral("RandomDelta")});
+    padding.addItems({QStringLiteral("PKCS7"),QStringLiteral("ANSI_X923"),
+                      QStringLiteral("ISO10126"),QStringLiteral("Zeros")});
+    layout.addRow(QStringLiteral("Контакт"), &contact);
+    layout.addRow(QStringLiteral("Алгоритм"), &cipher);
+    layout.addRow(QStringLiteral("Режим"), &mode);
+    layout.addRow(QStringLiteral("Набивка"), &padding);
+    QPushButton make(QStringLiteral("Создать"));
+    layout.addRow(&make);
+    connect(&make, &QPushButton::clicked, &dialog, &QDialog::accept);
+    if (dialog.exec() != QDialog::Accepted) return;
+    api_.post(QStringLiteral("/api/rooms"),
+              QJsonObject{{"contact_login", contact.currentData().toString()},
+                          {"cipher", cipher.currentText()}, {"mode", mode.currentText()},
+                          {"padding", padding.currentText()}},
+              [this](const ApiResponse& response) {
+        if (!response.ok()) { notice(response.error, true); return; }
+        notice(QStringLiteral("Независимая комната создана. Выберите её в списке."));
+        refreshRooms();
+    });
+}
+
+QString MainWindow::roomPath(const QString& suffix) const {
+    return QStringLiteral("/api/rooms/") + roomId_ + suffix;
+}
+
+void MainWindow::resetRoomState() {
+    // Save transient per-room transport state before changing the view. Never
+    // wipe the DH/session key or message history on an ordinary UI switch.
+    if (!roomId_.isEmpty()) {
+        roomEpoch_.insert(roomId_, sessionEpoch_);
+        roomPackets_.insert(roomId_, std::move(packets_));
+        roomCompleted_.insert(roomId_, std::move(completed_));
+    }
+    ++roomVersion_;
+    roomId_.clear();
+    peerId_.clear();
+    roomCreator_.clear();
+    roomPeer_.clear();
+    sessionEpoch_.clear();
+    crypto_ = QSharedPointer<ChatCrypto>::create();
+    packets_.clear();
+    completed_.clear();
+    outbound_.clear();
+    outboundText_.clear();
+    outboundIndex_ = 0;
+    outboundRetries_ = 0;
+    sending_ = false;
+    peerBusy_ = false;
+    pollBusy_ = false;
+    sessionBusy_ = false;
+    joining_ = false;
+    keyPublishing_ = false;
+    leaving_ = false;
+    options_ = {};
+    roomTitle_->setText(QStringLiteral("Выберите комнату"));
+    keyStatus_->setText(QStringLiteral("Не подключено"));
+    chat_->clear();  // Clear only the view; roomHistory_ remains untouched.
+    sendButton_->setEnabled(false);
+    compose_->setEnabled(true);
+    closeButton_->setEnabled(false);
+    discardButton_->setEnabled(false);
+}
+
+void MainWindow::dropCachedRoom(const QString& id) {
+    roomCrypto_.remove(id);
+    roomEpoch_.remove(id);
+    previousRoomKeys_.remove(id);
+    undecryptablePackets_.remove(id);
+    publishedRoomKeys_.remove(id);
+    roomHistory_.remove(id);
+    roomPackets_.remove(id);
+    roomCompleted_.remove(id);
+}
+
+void MainWindow::openRoom(const QJsonObject& room) {
+    if (leaving_) return;
+    const QString nextId = idFrom(room, "room_id");
+    if (nextId.isEmpty() || nextId == roomId_) return;
+    if (sending_) {
+        notice(QStringLiteral("Дождитесь завершения отправки перед переключением комнаты."), true);
+        return;
+    }
+    resetRoomState();
+    roomId_ = nextId;
+    roomCreator_ = idFrom(room, "creator_id");
+    roomPeer_ = idFrom(room, "peer_id");
+    peerId_ = roomCreator_ == myId_ ? roomPeer_ : roomCreator_;
+    options_ = {idFrom(room, "cipher"), idFrom(room, "mode"), idFrom(room, "padding")};
+    crypto_ = roomCrypto_.value(nextId);
+    if (!crypto_) {
+        crypto_ = QSharedPointer<ChatCrypto>::create();
+        roomCrypto_.insert(nextId, crypto_);
+    }
+    sessionEpoch_ = roomEpoch_.value(nextId);
+    packets_ = roomPackets_.take(nextId);
+    completed_ = roomCompleted_.take(nextId);
+    roomTitle_->setText(QStringLiteral("Комната #%1 • %2 / %3 / %4")
+                         .arg(roomId_, options_.cipher, options_.mode, options_.padding));
+    renderRoomHistory();
+    discardButton_->setEnabled(!undecryptablePackets_.value(roomId_).isEmpty());
+    keyStatus_->setText(QStringLiteral("Проверяем DH-сеанс комнаты…"));
+    closeButton_->setEnabled(true);
+    joining_ = true;
+    joinActiveRoom(roomVersion_);
+}
+
+void MainWindow::joinActiveRoom(quint64 version) {
+    joining_ = true;
+    api_.post(roomPath(QStringLiteral("/join")), {}, [this, version](const ApiResponse& response) {
+        if (version != roomVersion_ || roomId_.isEmpty()) return;
+        joining_ = false;
+        if (!response.ok()) {
+            const QString detail = response.error;
+            resetRoomState();
+            notice(QStringLiteral("Не удалось присоединиться: ") + detail, true);
+            return;
+        }
+        const QString actualEpoch = idFrom(response.data.value(QStringLiteral("session")).toObject(), "epoch");
+        if (!sessionEpoch_.isEmpty() && !actualEpoch.isEmpty() && actualEpoch != sessionEpoch_) {
+            // The server invalidated DH (explicit leave/logout/new login).
+            // Old chat messages stay visible, but old keys must not be reused.
+            archiveActiveKey();
+            publishedRoomKeys_.remove(roomId_);
+            // Preserve completed packet IDs across DH generations to reject replays.
+            // Pending ciphertext is still present in RabbitMQ and will be retried.
+            appendMessage(QStringLiteral("Система"),
+                          QStringLiteral("Сервер обновил DH-сеанс. Создаётся новый ключ; "
+                                         "старые сообщения в истории сохранены."), false);
+        }
+        sessionEpoch_ = actualEpoch;
+        roomEpoch_.insert(roomId_, sessionEpoch_);
+        if (crypto_->ready()) {
+            keyStatus_->setText(QStringLiteral("Сеансовый ключ сохранён для этой комнаты. "
+                                               "Собеседник может не открывать чат."));
+            sendButton_->setEnabled(true);
+            pollFragments();
+        } else if (publishedRoomKeys_.contains(roomId_)) {
+            keyStatus_->setText(QStringLiteral("Ожидание DH-ключа второго участника…"));
+            fetchPeerKey();
+        } else {
+            publishOwnKey();
+        }
+    });
+}
+
+void MainWindow::publishOwnKey() {
+    if (roomId_.isEmpty() || keyPublishing_) return;
+    keyPublishing_ = true;
+    const quint64 version = roomVersion_;
+    const quint64 account = accountVersion_;
+    const QString publishingRoom = roomId_;
+    try {
+        const QString pub = crypto_->startExchange();
+        publishedRoomKeys_.insert(publishingRoom); // also marks in-flight publishes
+        keyStatus_->setText(QStringLiteral("Ожидание DH-ключа второго участника…"));
+        api_.post(roomPath(QStringLiteral("/dh/public-key")),
+                  QJsonObject{{"public_key_hex", pub}},
+                  [this, version, account, publishingRoom](const ApiResponse& result) {
+            if (account != accountVersion_) return;
+            if (!result.ok()) publishedRoomKeys_.remove(publishingRoom);
+            if (version != roomVersion_ || roomId_ != publishingRoom) return;
+            keyPublishing_ = false;
+            if (!result.ok()) {
+                keyStatus_->setText(QStringLiteral("Не удалось опубликовать ключ."));
+                notice(result.error, true);
+            } else fetchPeerKey();
+        });
+    } catch (const std::exception& e) {
+        publishedRoomKeys_.remove(publishingRoom);
+        keyPublishing_ = false;
+        keyStatus_->setText(QStringLiteral("Ошибка DH."));
+        notice(QStringLiteral("DH: ") + QString::fromUtf8(e.what()), true);
+    }
+}
+
+void MainWindow::archiveActiveKey() {
+    if (roomId_.isEmpty()) return;
+    if (crypto_ && crypto_->ready() && !sessionEpoch_.isEmpty()) {
+        auto& archive = previousRoomKeys_[roomId_];
+        archive.append(PreviousKey{sessionEpoch_, crypto_});
+        // Keep a small bounded number of historical keys, only in process memory.
+        while (archive.size() > 4) archive.removeFirst();
+    }
+    crypto_ = QSharedPointer<ChatCrypto>::create();
+    roomCrypto_.insert(roomId_, crypto_);
+}
+
+void MainWindow::rotateLocalKeys(const QString& epoch) {
+    if (roomId_.isEmpty() || epoch.isEmpty()) return;
+    ++roomVersion_; // invalidate outstanding replies of previous key generation
+    archiveActiveKey();
+    sessionEpoch_ = epoch;
+    roomEpoch_.insert(roomId_, epoch);
+    publishedRoomKeys_.remove(roomId_);
+    // The old key must survive to verify still-queued ciphertext.
+    // Do not reset completed IDs: replays may arrive after a rotation.
+    outbound_.clear();
+    outboundText_.clear();
+    outboundIndex_ = 0;
+    outboundRetries_ = 0;
+    sending_ = false;
+    peerBusy_ = false;
+    pollBusy_ = false;
+    keyPublishing_ = false;
+    sessionBusy_ = false;
+    sendButton_->setEnabled(false);
+    compose_->setEnabled(true);
+    appendMessage(QStringLiteral("Система"),
+                  QStringLiteral("DH-сеанс обновлён. Предыдущий ключ временно сохранён "
+                                 "для запоздавших сообщений; создаётся новый сеансовый ключ."), false);
+    publishOwnKey();
+}
+
+void MainWindow::checkSession() {
+    if (roomId_.isEmpty() || sessionBusy_ || joining_ || leaving_) return;
+    sessionBusy_ = true;
+    const quint64 version = roomVersion_;
+    api_.get(roomPath(QStringLiteral("/session")), [this, version](const ApiResponse& response) {
+        if (version != roomVersion_) return;
+        sessionBusy_ = false;
+        if (leaving_) return;
+        if (response.status == 404) {
+            resetRoomState();
+            refreshRooms();
+            notice(QStringLiteral("Комната закрыта или контакт удалён."), true);
+            return;
+        }
+        if (!response.ok()) { notice(response.error, true); return; }
+        const QJsonObject session = response.data.value(QStringLiteral("session")).toObject();
+        if (!session.value(QStringLiteral("joined")).toBool()) {
+            resetRoomState();
+            notice(QStringLiteral("Сервер сбросил подключение. Выберите комнату и присоединитесь снова."), true);
+            refreshRooms();
+            return;
+        }
+        const QString epoch = idFrom(session, "epoch");
+        if (!epoch.isEmpty() && epoch != sessionEpoch_) {
+            rotateLocalKeys(epoch);
+            return;
+        }
+        if (!keyPublishing_ && !crypto_->ready()) fetchPeerKey();
+        else if (crypto_->ready()) pollFragments();
+    });
+}
+
+void MainWindow::fetchPeerKey() {
+    if (peerBusy_ || keyPublishing_ || joining_ || roomId_.isEmpty() || crypto_->ready()) return;
+    peerBusy_ = true;
+    const quint64 version = roomVersion_;
+    api_.get(roomPath(QStringLiteral("/dh/peer-key")), [this, version](const ApiResponse& response) {
+        if (version != roomVersion_) return;
+        peerBusy_ = false;
+        const QString epoch = idFrom(response.data, "epoch");
+        if (!epoch.isEmpty() && epoch != sessionEpoch_) {
+            rotateLocalKeys(epoch);
+            return;
+        }
+        if (response.status == 202) return; // peer not connected yet
+        if (!response.ok()) { notice(response.error, true); return; }
+        if (idFrom(response.data, "status") != QStringLiteral("available")) return;
+        try {
+            const QByteArray expected = ChatCrypto::expectedContext(
+                roomId_, roomCreator_, roomPeer_, options_);
+            crypto_->finishExchange(idFrom(response.data, "public_key_hex"),
+                                   idFrom(response.data, "key_context").toUtf8(), expected);
+            keyStatus_->setText(QStringLiteral("Сеансовый ключ готов • SHA-256 DH-ключа собеседника: %1. "
+                                               "Сверьте отпечаток вне чата! (личность пока не проверена)")
+                                    .arg(crypto_->peerFingerprint()));
+            sendButton_->setEnabled(true);
+            appendMessage(QStringLiteral("Система"),
+                          QStringLiteral("DH завершён. Данные шифруются на этом компьютере, "
+                                         "но личность второго участника не проверена."), false);
+            pollFragments();
+        } catch (const std::exception& e) {
+            keyStatus_->setText(QStringLiteral("Ошибка согласования ключа."));
+            notice(QString::fromUtf8(e.what()), true);
+        }
+    });
+}
+
+void MainWindow::closeRoom() {
+    if (roomId_.isEmpty() || leaving_ || joining_) return;
+    if (sending_) {
+        notice(QStringLiteral("Дождитесь отправки всех фрагментов перед закрытием комнаты."), true);
+        return;
+    }
+    const QString closedRoom = roomId_;
+    const quint64 version = roomVersion_;
+    leaving_ = true;
+    closeButton_->setEnabled(false);
+    sendButton_->setEnabled(false);
+    api_.post(roomPath(QStringLiteral("/close")), {}, [this, version, closedRoom](const ApiResponse& response) {
+        if (version != roomVersion_) return;
+        leaving_ = false;
+        if (!response.ok()) {
+            closeButton_->setEnabled(true);
+            sendButton_->setEnabled(crypto_->ready() && !sending_);
+            notice(response.error, true);
+            return;
+        }
+        resetRoomState();
+        dropCachedRoom(closedRoom);
+        notice(QStringLiteral("Комната закрыта. Её локальный сеанс удалён."));
+        refreshRooms();
+    });
+}
+
+void MainWindow::renderMessage(const ChatLine& entry) {
+    const QString color = entry.outgoing ? QStringLiteral("#9ac4ff") : QStringLiteral("#aee3cf");
+    const QString escaped = entry.body.toHtmlEscaped().replace(u'\n', QStringLiteral("<br>"));
+    chat_->append(QStringLiteral("<p><span style='color:%1'><b>%2</b></span> "
+                                 "<span style='color:#8292a6'>%3</span><br>%4</p>")
+                      .arg(color, entry.who.toHtmlEscaped(), entry.timestamp.toHtmlEscaped(), escaped));
+    chat_->verticalScrollBar()->setValue(chat_->verticalScrollBar()->maximum());
+}
+
+void MainWindow::renderRoomHistory() {
+    chat_->clear();
+    for (const auto& item : roomHistory_.value(roomId_)) renderMessage(item);
+}
+
+void MainWindow::appendMessage(const QString& who, const QString& body, bool outgoing) {
+    if (roomId_.isEmpty()) return;
+    ChatLine line{who, body, QDateTime::currentDateTime().toString(QStringLiteral("HH:mm:ss")), outgoing};
+    roomHistory_[roomId_].append(line);
+    renderMessage(line);
+}
+
+void MainWindow::sendMessage() {
+    if (!crypto_->ready() || sending_ || roomId_.isEmpty()) return;
+    const QString body = compose_->toPlainText();
+    if (body.trimmed().isEmpty()) return;
+    try {
+        const QByteArray packet = crypto_->sealText(body, options_);
+        const QString id = QUuid::createUuid().toString(QUuid::WithoutBraces);
+        outbound_ = ChatCrypto::fragmentPacket(packet, id);
+        outboundText_ = body;
+        outboundIndex_ = 0;
+        outboundRetries_ = 0;
+        sending_ = true;
+        sendButton_->setEnabled(false);
+        compose_->setEnabled(false);
+        sendNextFragment();
+    } catch (const std::exception& e) {
+        notice(QString::fromUtf8(e.what()), true);
+    }
+}
+
+void MainWindow::sendNextFragment() {
+    if (!sending_ || roomId_.isEmpty()) return;
+    if (outboundIndex_ >= outbound_.size()) {
+        sending_ = false;
+        sendButton_->setEnabled(crypto_->ready());
+        compose_->setEnabled(true);
+        appendMessage(QStringLiteral("Вы"), outboundText_, true);
+        compose_->clear();
+        notice(QStringLiteral("Фрагменты приняты транспортом (доставка получателю ещё не подтверждена)."));
+        outbound_.clear();
+        outboundText_.clear();
+        return;
+    }
+    const quint64 version = roomVersion_;
+    api_.post(roomPath(QStringLiteral("/fragments")), outbound_.at(outboundIndex_),
+              [this, version](const ApiResponse& response) {
+        if (version != roomVersion_ || !sending_) return;
+        const QString status = idFrom(response.data, "status");
+        if (response.status == 202 && status == QStringLiteral("queue_initializing")) {
+            if (++outboundRetries_ > 12) {
+                sending_ = false;
+                sendButton_->setEnabled(crypto_->ready());
+                compose_->setEnabled(true);
+                notice(QStringLiteral("Очередь не готова. Часть фрагментов могла быть отправлена."), true);
+                return;
+            }
+            QTimer::singleShot(700, this, [this, version] {
+                if (roomVersion_ == version) sendNextFragment();
+            });
+            return;
+        }
+        if (!response.ok() || status != QStringLiteral("submitted_to_transport")) {
+            sending_ = false;
+            sendButton_->setEnabled(crypto_->ready());
+            compose_->setEnabled(true);
+            notice(QStringLiteral("Отправка остановлена: %1. Возможна частичная доставка.")
+                       .arg(response.error.isEmpty() ? status : response.error), true);
+            return;
+        }
+        ++outboundIndex_;
+        outboundRetries_ = 0;
+        sendNextFragment();
+    });
+}
+
+void MainWindow::pollFragments() {
+    if (pollBusy_ || roomId_.isEmpty() || !crypto_->ready()) return;
+    pollBusy_ = true;
+    const quint64 version = roomVersion_;
+    api_.get(roomPath(QStringLiteral("/fragments")), [this, version](const ApiResponse& response) {
+        if (version != roomVersion_) return;
+        pollBusy_ = false;
+        if (response.status == 202) return;
+        if (!response.ok()) { notice(response.error, true); return; }
+        for (const auto& item : response.data.value(QStringLiteral("fragments")).toArray())
+            receiveFragment(item.toObject());
+    });
+}
+
+void MainWindow::acknowledge(const QString& receipt) {
+    if (roomId_.isEmpty() || QUuid(receipt).isNull()) return;
+    api_.post(roomPath(QStringLiteral("/fragments/") + receipt + QStringLiteral("/ack")), {},
+              [this](const ApiResponse& response) {
+        if (!response.ok() && response.status != 404)
+            notice(QStringLiteral("ACK: ") + response.error, true);
+    });
+}
+
+void MainWindow::receiveFragment(const QJsonObject& obj) {
+    if (!crypto_->ready()) return;
+    const QString id = idFrom(obj, "packet_id");
+    const QString receipt = idFrom(obj, "receipt_id");
+    const QString sender = idFrom(obj, "sender_id");
+    const QJsonValue indexVal = obj.value(QStringLiteral("index"));
+    const QJsonValue totalVal = obj.value(QStringLiteral("total"));
+    if (QUuid(id).isNull() || QUuid(receipt).isNull() || sender != peerId_ ||
+        !indexVal.isDouble() || !totalVal.isDouble()) return;
+    const int index = indexVal.toInt(-1);
+    const int total = totalVal.toInt(0);
+    if (total <= 0 || total > 1024 || index < 0 || index >= total ||
+        indexVal.toDouble() != index || totalVal.toDouble() != total) return;
+    if (completed_.contains(id)) { acknowledge(receipt); return; }
+    const QByteArray chunk = ChatCrypto::decodeBase64Canonical(
+        idFrom(obj, "ciphertext_base64"), 64 * 1024);
+    if (chunk.isEmpty()) return;
+    if (!packets_.contains(id)) {
+        if (packets_.size() >= 24) { notice(QStringLiteral("Слишком много незавершённых пакетов."), true); return; }
+        PendingPacket fresh;
+        fresh.total = total;
+        fresh.sender = sender;
+        fresh.chunks.resize(total);
+        packets_.insert(id, std::move(fresh));
+    }
+    auto& pending = packets_[id];
+    if (pending.total != total || pending.sender != sender) return;
+    if (!pending.chunks[index].isEmpty() && pending.chunks[index] != chunk) return;
+    if (pending.chunks[index].isEmpty()) {
+        if (pending.bytes + chunk.size() > 256 * 1024) {
+            packets_.remove(id);
+            notice(QStringLiteral("Слишком большой пакет: фрагменты не подтверждены."), true);
+            return;
+        }
+        pending.bytes += chunk.size();
+        pending.chunks[index] = chunk;
+    }
+    if (!pending.receipts[index].contains(receipt)) pending.receipts[index].append(receipt);
+    for (const auto& part : pending.chunks) if (part.isEmpty()) return;
+
+    QByteArray packet;
+    packet.reserve(pending.bytes);
+    for (const auto& part : pending.chunks) packet.append(part);
+    QString plaintext;
+    QString matchedEpoch = sessionEpoch_;
+    bool authenticated = false;
+    try {
+        plaintext = crypto_->openText(packet, options_);
+        authenticated = true;
+    } catch (const std::exception&) {
+        // A delayed message may have been sealed before the peer rejoined or
+        // restarted. Never ignore HMAC; validate against previous session keys.
+        for (const PreviousKey& old : previousRoomKeys_.value(roomId_)) {
+            if (!old.crypto || !old.crypto->ready()) continue;
+            try {
+                plaintext = old.crypto->openText(packet, options_);
+                matchedEpoch = old.epoch;
+                authenticated = true;
+                break;
+            } catch (const std::exception&) {}
+        }
+    }
+    if (!authenticated) {
+        const bool firstError = !undecryptablePackets_[roomId_].contains(id);
+        undecryptablePackets_[roomId_].insert(id);
+        discardButton_->setEnabled(true);
+        if (firstError) notice(QStringLiteral(
+            "Пакет %1 не прошёл HMAC ни с текущим, ни с сохранёнными ключами. "
+            "Возможно, он из сеанса до перезапуска или был повреждён. "
+            "Не подтверждён; при необходимости удалите его вручную.").arg(id), true);
+        return;
+    }
+    {
+        QStringList receipts;
+        for (auto it = pending.receipts.cbegin(); it != pending.receipts.cend(); ++it)
+            receipts.append(it.value());
+        packets_.remove(id);
+        undecryptablePackets_[roomId_].remove(id);
+        discardButton_->setEnabled(!undecryptablePackets_.value(roomId_).isEmpty());
+        if (completed_.size() >= 512) completed_.clear();
+        completed_.insert(id);
+        appendMessage(QStringLiteral("Собеседник"), plaintext, false);
+        if (matchedEpoch != sessionEpoch_)
+            notice(QStringLiteral("Получено запоздавшее сообщение из предыдущего DH-сеанса."));
+        for (const QString& receiptId : receipts) acknowledge(receiptId);
+    }
+}
+
+void MainWindow::discardUndecryptable() {
+    if (roomId_.isEmpty()) return;
+    const QSet<QString> ids = undecryptablePackets_.value(roomId_);
+    if (ids.isEmpty()) return;
+    const auto answer = QMessageBox::question(
+        this, QStringLiteral("Удаление непроверенных пакетов"),
+        QStringLiteral("Не удалось проверить HMAC у %1 пакетов. "
+                       "Они могли быть отправлены с ключом предыдущего запуска или повреждены. "
+                       "Удалить эти пакеты из очереди без возможности восстановления? ")
+            .arg(ids.size()),
+        QMessageBox::Yes | QMessageBox::No, QMessageBox::No);
+    if (answer != QMessageBox::Yes) return;
+    int ackCount = 0;
+    for (const QString& packetId : ids) {
+        const auto it = packets_.constFind(packetId);
+        if (it == packets_.cend()) continue;
+        for (auto receipts = it->receipts.cbegin(); receipts != it->receipts.cend(); ++receipts)
+            for (const QString& receipt : receipts.value()) { acknowledge(receipt); ++ackCount; }
+        packets_.remove(packetId);
+    }
+    undecryptablePackets_.remove(roomId_);
+    discardButton_->setEnabled(false);
+    notice(QStringLiteral("Отправлено %1 подтверждений удаления. Эти пакеты не расшифрованы.")
+               .arg(ackCount));
+}
+
+} // namespace hyro::client

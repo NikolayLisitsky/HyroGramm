@@ -1,3 +1,16 @@
+## Актуальное обновление 9.1 — жизненный цикл комнат (ноябрь 2026)
+
+Разрешено несколько открытых комнат для одних и тех же контактов.
+После «Покинуть» можно снова нажать «Присоединиться».
+Смена участника или его сессии приводит к ротации временных DH-ключей у обоих клиентов.
+SQL-миграция запускается автоматически при старте сервера, существующие комнаты сохраняются.
+Проверка: `scripts/rooms_smoke.ps1`, `scripts/rooms_multi_rejoin_smoke.ps1` и CTest.
+Подробности: [docs/14_room_lifecycle.md](docs/14_room_lifecycle.md).
+
+> Не использовать для реальных секретов до аутентификации DH и TLS.
+
+---
+
 # HyroGramm — этап 7: секретные комнаты
 
 Курсовой проект по основам криптографии, оценка «отлично», вариант №6: **Camellia + RC6**.
@@ -163,3 +176,17 @@ HTTP smoke-test. На следующем этапе: RabbitMQ, доставка 
 See `docs/12_rabbitmq.md` for installation, environment variables, HTTP
 fragment endpoints and limitations. With `HYROGRAMM_ENABLE_RABBITMQ=ON`
 this stage requires MSYS2 UCRT64 package `mingw-w64-ucrt-x86_64-amqp-cpp`.
+
+## Stage 9 — Qt client (Windows / localhost)
+
+The desktop Qt Widgets client is now implemented in `client/`. It supports
+account registration and login, contact requests, secret rooms, ephemeral DH
+key exchange, client-side `SecureMessage` sealing/opening, and RabbitMQ-backed
+ciphertext delivery via the existing server HTTP API. Run **two independent**
+`HyroGrammClient.exe` processes to test messaging between two accounts.
+
+This is an **educational localhost-only** prototype: there is no authenticated
+peer identity, TLS, persistent local history, publisher confirmation, or reliable
+crash recovery. Never use it for real secrets.
+
+Full setup, build, and manual verification: [docs/13_qt_client.md](docs/13_qt_client.md).
