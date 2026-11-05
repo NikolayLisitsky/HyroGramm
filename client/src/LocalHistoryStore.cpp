@@ -1,0 +1,291 @@
+#include "LocalHistoryStore.h"
+
+#include <QDir>
+#include <QFileInfo>
+#include <QJsonDocument>
+#include <QJsonObject>
+#include <QJsonParseError>
+#include <QRegularExpression>
+#include <QSqlError>
+#include <QSqlQuery>
+#include <QStandardPaths>
+#include <QUuid>
+
+#include <sodium.h>
+
+#include <algorithm>
+#include <cstring>
+#include <utility>
+
+namespace hyro::client {
+namespace {
+constexpr char kVerifier[] = "HyroGramm local-history verifier v1";
+constexpr int kMaxBody = 512 * 1024;
+
+bool fail(QString* error, const QString& description) {
+    if (error) *error = description;
+    return false;
+}
+
+bool validId(const QString& id) {
+    static const QRegularExpression pattern(QStringLiteral("^[1-9][0-9]{0,18}$"));
+    return pattern.match(id).hasMatch();
+}
+
+QByteArray serialized(const StoredMessage& message) {
+    return QJsonDocument(QJsonObject{
+        {"v", 1}, {"room", message.roomId}, {"id", message.messageId},
+        {"author", message.author}, {"text", message.body},
+        {"timestamp", message.timestamp}, {"outgoing", message.outgoing}
+    }).toJson(QJsonDocument::Compact);
+}
+
+bool parseMessage(const QByteArray& plaintext, const QString& roomId,
+                  const QString& messageId, StoredMessage* result) {
+    QJsonParseError parseError{};
+    const auto doc = QJsonDocument::fromJson(plaintext, &parseError);
+    if (parseError.error != QJsonParseError::NoError || !doc.isObject()) return false;
+    const QJsonObject obj = doc.object();
+    if (obj.value(QStringLiteral("v")).toInt() != 1 ||
+        obj.value(QStringLiteral("room")).toString() != roomId ||
+        obj.value(QStringLiteral("id")).toString() != messageId ||
+        !obj.value(QStringLiteral("outgoing")).isBool() ||
+        !obj.value(QStringLiteral("text")).isString() ||
+        !obj.value(QStringLiteral("timestamp")).isString() ||
+        !obj.value(QStringLiteral("author")).isString()) return false;
+    if (result) {
+        result->roomId = roomId;
+        result->messageId = messageId;
+        result->author = obj.value(QStringLiteral("author")).toString();
+        result->body = obj.value(QStringLiteral("text")).toString();
+        result->timestamp = obj.value(QStringLiteral("timestamp")).toString();
+        result->outgoing = obj.value(QStringLiteral("outgoing")).toBool();
+    }
+    return true;
+}
+} // namespace
+
+LocalHistoryStore::~LocalHistoryStore() { close(); }
+
+bool LocalHistoryStore::isOpen() const noexcept {
+    return keyReady_ && database_.isValid() && database_.isOpen();
+}
+
+void LocalHistoryStore::close() {
+    if (database_.isValid()) database_.close();
+    database_ = QSqlDatabase{};
+    if (!connectionName_.isEmpty()) {
+        QSqlDatabase::removeDatabase(connectionName_);
+        connectionName_.clear();
+    }
+    sodium_memzero(key_.data(), key_.size());
+    keyReady_ = false;
+    accountId_.clear();
+    databasePath_.clear();
+}
+
+QByteArray LocalHistoryStore::encrypt(const QByteArray& plaintext) const {
+    if (!isOpen() || plaintext.isEmpty() || plaintext.size() > kMaxBody) return {};
+    QByteArray sealed(int(crypto_secretbox_NONCEBYTES + crypto_secretbox_MACBYTES) + plaintext.size(),
+                      Qt::Uninitialized);
+    auto* nonce = reinterpret_cast<unsigned char*>(sealed.data());
+    randombytes_buf(nonce, crypto_secretbox_NONCEBYTES);
+    auto* cipher = nonce + crypto_secretbox_NONCEBYTES;
+    if (crypto_secretbox_easy(cipher,
+                              reinterpret_cast<const unsigned char*>(plaintext.constData()),
+                              static_cast<unsigned long long>(plaintext.size()), nonce,
+                              key_.data()) != 0) return {};
+    return sealed;
+}
+
+bool LocalHistoryStore::decrypt(const QByteArray& ciphertext, QByteArray* plaintext) const {
+    if (!isOpen() || !plaintext ||
+        ciphertext.size() < int(crypto_secretbox_NONCEBYTES + crypto_secretbox_MACBYTES) ||
+        ciphertext.size() > kMaxBody + int(crypto_secretbox_NONCEBYTES + crypto_secretbox_MACBYTES))
+        return false;
+    const auto* nonce = reinterpret_cast<const unsigned char*>(ciphertext.constData());
+    const auto* cipher = nonce + crypto_secretbox_NONCEBYTES;
+    const int plainSize = ciphertext.size() - int(crypto_secretbox_NONCEBYTES + crypto_secretbox_MACBYTES);
+    QByteArray result(plainSize, Qt::Uninitialized);
+    if (crypto_secretbox_open_easy(
+            reinterpret_cast<unsigned char*>(result.data()), cipher,
+            static_cast<unsigned long long>(plainSize + crypto_secretbox_MACBYTES),
+            nonce, key_.data()) != 0) {
+        sodium_memzero(result.data(), static_cast<size_t>(result.size()));
+        return false;
+    }
+    *plaintext = std::move(result);
+    return true;
+}
+
+bool LocalHistoryStore::initializeKey(const QString& password, QString* error) {
+    QByteArray salt;
+    QByteArray verifier;
+    {
+        QSqlQuery query(database_);
+        if (!query.exec(QStringLiteral("SELECT name, value FROM local_meta WHERE name IN ('salt','verifier')")))
+            return fail(error, query.lastError().text());
+        while (query.next()) {
+            const QString name = query.value(0).toString();
+            if (name == QStringLiteral("salt")) salt = query.value(1).toByteArray();
+            if (name == QStringLiteral("verifier")) verifier = query.value(1).toByteArray();
+        }
+    }
+    const bool fresh = salt.isEmpty() && verifier.isEmpty();
+    if (!fresh && (salt.size() != crypto_pwhash_SALTBYTES || verifier.isEmpty()))
+        return fail(error, QStringLiteral("Повреждены параметры шифрования локальной истории."));
+    if (fresh) {
+        salt.resize(crypto_pwhash_SALTBYTES);
+        randombytes_buf(salt.data(), static_cast<size_t>(salt.size()));
+    }
+
+    QByteArray utf8 = password.toUtf8();
+    const int result = crypto_pwhash(
+        key_.data(), key_.size(), utf8.constData(),
+        static_cast<unsigned long long>(utf8.size()),
+        reinterpret_cast<const unsigned char*>(salt.constData()),
+        crypto_pwhash_OPSLIMIT_INTERACTIVE, crypto_pwhash_MEMLIMIT_INTERACTIVE,
+        crypto_pwhash_ALG_ARGON2ID13);
+    sodium_memzero(utf8.data(), static_cast<size_t>(utf8.size()));
+    if (result != 0) return fail(error, QStringLiteral("Недостаточно памяти для Argon2id."));
+    keyReady_ = true;
+
+    if (fresh) {
+        const QByteArray encrypted = encrypt(QByteArray(kVerifier));
+        if (encrypted.isEmpty()) return fail(error, QStringLiteral("Не удалось зашифровать метаданные."));
+        if (!database_.transaction()) return fail(error, database_.lastError().text());
+        bool ok = false;
+        {
+            QSqlQuery query(database_);
+            if (query.prepare(QStringLiteral("INSERT INTO local_meta(name, value) VALUES(:name, :value)"))) {
+                query.bindValue(QStringLiteral(":name"), QStringLiteral("salt"));
+                query.bindValue(QStringLiteral(":value"), salt);
+                ok = query.exec();
+            }
+            if (ok && query.prepare(QStringLiteral("INSERT INTO local_meta(name, value) VALUES(:name, :value)"))) {
+                query.bindValue(QStringLiteral(":name"), QStringLiteral("verifier"));
+                query.bindValue(QStringLiteral(":value"), encrypted);
+                ok = query.exec();
+            } else if (ok) ok = false;
+            if (!ok && error) *error = query.lastError().text();
+        }
+        if (!ok) { database_.rollback(); return false; }
+        if (!database_.commit()) return fail(error, database_.lastError().text());
+    } else {
+        QByteArray verified;
+        if (!decrypt(verifier, &verified) || verified != QByteArray(kVerifier))
+            return fail(error, QStringLiteral("Не удалось открыть историю: неправильный пароль или повреждена база."));
+        sodium_memzero(verified.data(), static_cast<size_t>(verified.size()));
+    }
+    return true;
+}
+
+bool LocalHistoryStore::openAccount(const QString& accountId, const QString& password,
+                                    QString* error, const QString& baseDirectory) {
+    close();
+    if (error) error->clear();
+    if (!validId(accountId) || password.isEmpty())
+        return fail(error, QStringLiteral("Некорректный аккаунт или пустой пароль."));
+    if (sodium_init() < 0) return fail(error, QStringLiteral("Не удалось инициализировать libsodium."));
+
+    const QString directory = baseDirectory.isEmpty()
+        ? QStandardPaths::writableLocation(QStandardPaths::AppLocalDataLocation)
+        : baseDirectory;
+    if (directory.isEmpty() || !QDir().mkpath(directory))
+        return fail(error, QStringLiteral("Не удалось создать каталог локальных данных."));
+
+    connectionName_ = QUuid::createUuid().toString(QUuid::WithoutBraces);
+    databasePath_ = QDir(directory).filePath(QStringLiteral("history_%1.sqlite").arg(accountId));
+    accountId_ = accountId;
+    database_ = QSqlDatabase::addDatabase(QStringLiteral("QSQLITE"), connectionName_);
+    database_.setDatabaseName(databasePath_);
+    database_.setConnectOptions(QStringLiteral("QSQLITE_BUSY_TIMEOUT=5000"));
+    if (!database_.open()) {
+        const QString description = database_.lastError().text();
+        close();
+        return fail(error, QStringLiteral("SQLite: ") + description);
+    }
+    bool created = false;
+    {
+        QSqlQuery q(database_);
+        created = q.exec(QStringLiteral(
+            "CREATE TABLE IF NOT EXISTS local_meta(name TEXT PRIMARY KEY, value BLOB NOT NULL)")) &&
+            q.exec(QStringLiteral(
+            "CREATE TABLE IF NOT EXISTS messages("
+            "seq INTEGER PRIMARY KEY AUTOINCREMENT, "
+            "room_id TEXT NOT NULL, message_id TEXT NOT NULL, payload BLOB NOT NULL, "
+            "UNIQUE(room_id, message_id))")) &&
+            q.exec(QStringLiteral(
+            "CREATE INDEX IF NOT EXISTS messages_room_seq ON messages(room_id, seq)"));
+        if (!created && error) *error = q.lastError().text();
+    }
+    if (!created || !initializeKey(password, error)) { close(); return false; }
+    return true;
+}
+
+bool LocalHistoryStore::save(const StoredMessage& message, bool* inserted, QString* error) {
+    if (inserted) *inserted = false;
+    if (!isOpen() || !validId(message.roomId) || message.messageId.isEmpty() ||
+        message.messageId.size() > 90 || message.body.toUtf8().size() > 131072)
+        return fail(error, QStringLiteral("Некорректная запись истории."));
+    const QByteArray payload = encrypt(serialized(message));
+    if (payload.isEmpty()) return fail(error, QStringLiteral("Не удалось зашифровать историю."));
+    {
+        QSqlQuery q(database_);
+        if (!q.prepare(QStringLiteral(
+            "INSERT OR IGNORE INTO messages(room_id, message_id, payload) "
+            "VALUES(:room, :id, :payload)"))) return fail(error, q.lastError().text());
+        q.bindValue(QStringLiteral(":room"), message.roomId);
+        q.bindValue(QStringLiteral(":id"), message.messageId);
+        q.bindValue(QStringLiteral(":payload"), payload);
+        if (!q.exec()) return fail(error, q.lastError().text());
+        if (q.numRowsAffected() == 1) {
+            if (inserted) *inserted = true;
+            return true;
+        }
+    }
+    // Only acknowledge duplicate transport packets if their local content is
+    // identical to the already authenticated and stored record.
+    QSqlQuery existing(database_);
+    if (!existing.prepare(QStringLiteral("SELECT payload FROM messages WHERE room_id=:room AND message_id=:id")))
+        return fail(error, existing.lastError().text());
+    existing.bindValue(QStringLiteral(":room"), message.roomId);
+    existing.bindValue(QStringLiteral(":id"), message.messageId);
+    if (!existing.exec() || !existing.next()) return fail(error, QStringLiteral("История: запись дубликата не найдена."));
+    QByteArray oldPlain;
+    StoredMessage old;
+    if (!decrypt(existing.value(0).toByteArray(), &oldPlain) ||
+        !parseMessage(oldPlain, message.roomId, message.messageId, &old))
+        return fail(error, QStringLiteral("История: не удалось проверить существующую запись."));
+    if (old.author != message.author || old.body != message.body ||
+        old.outgoing != message.outgoing)
+        return fail(error, QStringLiteral("История: конфликт идентификатора сообщения."));
+    return true;
+}
+
+bool LocalHistoryStore::loadRoom(const QString& roomId, QVector<StoredMessage>* messages,
+                                 QString* error) {
+    if (!isOpen() || !messages || !validId(roomId))
+        return fail(error, QStringLiteral("Некорректный запрос к истории."));
+    QSqlQuery q(database_);
+    q.setForwardOnly(true);
+    if (!q.prepare(QStringLiteral(
+        "SELECT message_id, payload FROM messages WHERE room_id=:room ORDER BY seq ASC")))
+        return fail(error, q.lastError().text());
+    q.bindValue(QStringLiteral(":room"), roomId);
+    if (!q.exec()) return fail(error, q.lastError().text());
+    QVector<StoredMessage> result;
+    while (q.next()) {
+        const QString messageId = q.value(0).toString();
+        const QByteArray cipher = q.value(1).toByteArray();
+        QByteArray plain;
+        StoredMessage item;
+        if (!decrypt(cipher, &plain) || !parseMessage(plain, roomId, messageId, &item))
+            return fail(error, QStringLiteral("Повреждена зашифрованная запись истории (HMAC/данные)."));
+        result.push_back(std::move(item));
+    }
+    *messages = std::move(result);
+    return true;
+}
+
+} // namespace hyro::client

@@ -132,11 +132,13 @@ if(HYROGRAMM_BUILD_APPS)
             client/main.cpp
             client/src/ApiClient.cpp
             client/src/ChatCrypto.cpp
+            client/src/LocalHistoryStore.cpp
             client/src/MainWindow.cpp)
         target_include_directories(HyroGrammClient PRIVATE client/include)
         target_compile_definitions(HyroGrammClient PRIVATE NOMINMAX)
+        target_include_directories(HyroGrammClient PRIVATE ${SODIUM_INCLUDE_DIR})
         target_link_libraries(HyroGrammClient PRIVATE
-            Qt6::Core Qt6::Widgets Qt6::Network HyroCrypto)
+            Qt6::Core Qt6::Widgets Qt6::Network Qt6::Sql HyroCrypto ${SODIUM_LIBRARY})
 
         if(HYROGRAMM_BUILD_TESTS AND BUILD_TESTING)
             add_executable(hyro_chat_crypto_tests
@@ -145,6 +147,15 @@ if(HYROGRAMM_BUILD_APPS)
             target_include_directories(hyro_chat_crypto_tests PRIVATE client/include)
             target_link_libraries(hyro_chat_crypto_tests PRIVATE Qt6::Core HyroCrypto)
             add_test(NAME HyroChatCryptoTest COMMAND hyro_chat_crypto_tests)
+
+            add_executable(hyro_local_history_tests
+                client/tests/local_history_tests.cpp
+                client/src/LocalHistoryStore.cpp)
+            target_include_directories(hyro_local_history_tests PRIVATE
+                client/include ${SODIUM_INCLUDE_DIR})
+            target_link_libraries(hyro_local_history_tests PRIVATE
+                Qt6::Core Qt6::Sql ${SODIUM_LIBRARY})
+            add_test(NAME HyroLocalHistoryTest COMMAND hyro_local_history_tests)
         endif()
     else()
         message(WARNING "Qt 6.8+ with Core, Network, Widgets, HttpServer, WebSockets, Sql not found. Only HyroCrypto/tests will be built. See README.md")

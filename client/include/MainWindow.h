@@ -2,6 +2,7 @@
 
 #include "ApiClient.h"
 #include "ChatCrypto.h"
+#include "LocalHistoryStore.h"
 
 #include <QHash>
 #include <QJsonObject>
@@ -55,7 +56,7 @@ private:
 
     void buildUi();
     void authenticate(bool registration);
-    void signedIn(const QString& token);
+    void signedIn(const QString& token, QString password);
     void logout();
     void refreshAll();
     void refreshContacts();
@@ -67,6 +68,7 @@ private:
     void createRoom();
     void openRoom(const QJsonObject& room);
     void closeRoom();
+    void disconnectRoom(const QString& id);
     void resetRoomState();
     void joinActiveRoom(quint64 version);
     void publishOwnKey();
@@ -80,14 +82,17 @@ private:
     void acknowledge(const QString& receipt);
     void sendMessage();
     void sendNextFragment();
-    void appendMessage(const QString& who, const QString& body, bool outgoing);
+    bool appendMessage(const QString& who, const QString& body, bool outgoing,
+                       const QString& messageId = {});
     void renderMessage(const ChatLine& entry);
-    void renderRoomHistory();
+    [[nodiscard]] bool renderRoomHistory();
     void dropCachedRoom(const QString& id);
     void notice(const QString& message, bool error = false);
     [[nodiscard]] QString roomPath(const QString& suffix = {}) const;
 
     ApiClient api_;
+    LocalHistoryStore historyStore_;
+    QSet<QString> historyLoaded_;
     QSharedPointer<ChatCrypto> crypto_ = QSharedPointer<ChatCrypto>::create();
     // A room remains joined while it is hidden. Keep its DH key in memory so
     // the peer can send even when this room is not the current view.
@@ -140,6 +145,7 @@ private:
     bool sending_ = false;
     QList<QJsonObject> outbound_;
     QString outboundText_;
+    QString outboundPacketId_;
     int outboundIndex_ = 0;
     int outboundRetries_ = 0;
     QHash<QString, PendingPacket> packets_;

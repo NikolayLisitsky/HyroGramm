@@ -11,6 +11,7 @@
 #include <QLabel>
 #include <QLineEdit>
 #include <QListWidget>
+#include <QMenu>
 #include <QMessageBox>
 #include <QPushButton>
 #include <QScrollBar>
@@ -206,6 +207,19 @@ void MainWindow::buildUi() {
     connect(roomsList_, &QListWidget::itemClicked, this, [this](QListWidgetItem* item) {
         openRoom(decodeItem(item));
     });
+    roomsList_->setContextMenuPolicy(Qt::CustomContextMenu);
+    connect(roomsList_, &QListWidget::customContextMenuRequested,
+            this, [this](const QPoint& point) {
+        QListWidgetItem* item = roomsList_->itemAt(point);
+        if (!item) return;
+        const QString id = idFrom(decodeItem(item), "room_id");
+        if (id.isEmpty()) return;
+        QMenu menu(this);
+        QAction* disconnect = menu.addAction(QStringLiteral(
+            "Отключиться от комнаты (не закрывать)"));
+        if (menu.exec(roomsList_->viewport()->mapToGlobal(point)) == disconnect)
+            disconnectRoom(id);
+    });
 
     splitter->addWidget(sidebar);
     auto* right = new QWidget;
@@ -282,19 +296,22 @@ void MainWindow::authenticate(bool registration) {
     const auto logIn = [this, login](const QString& pass) {
         api_.post(QStringLiteral("/api/auth/login"),
                   QJsonObject{{"login", login}, {"password", pass}},
-                  [this](const ApiResponse& response) {
+                  [this, pass = QString(pass)](const ApiResponse& response) mutable {
             authButton_->setEnabled(true);
             passwordInput_->clear();
             if (!response.ok()) {
+                pass.fill(QChar(u'\0'));
                 QMessageBox::warning(this, QStringLiteral("Ошибка входа"), response.error);
                 return;
             }
             const QString token = idFrom(response.data, "token");
             if (token.isEmpty()) {
+                pass.fill(QChar(u'\0'));
                 QMessageBox::warning(this, QStringLiteral("Ошибка"), QStringLiteral("Сервер не вернул токен."));
                 return;
             }
-            signedIn(token);
+            signedIn(token, pass);
+            pass.fill(QChar(u'\0'));
         });
     };
     if (registration) {
@@ -316,22 +333,35 @@ void MainWindow::authenticate(bool registration) {
     password.fill(QChar(u'\0'));
 }
 
-void MainWindow::signedIn(const QString& token) {
+void MainWindow::signedIn(const QString& token, QString password) {
     api_.setToken(token);
     const quint64 version = ++accountVersion_;
-    api_.get(QStringLiteral("/api/auth/me"), [this, version](const ApiResponse& result) {
-        if (version != accountVersion_) return;
+    api_.get(QStringLiteral("/api/auth/me"),
+             [this, version, password = std::move(password)](const ApiResponse& result) mutable {
+        if (version != accountVersion_) { password.fill(QChar(u'\0')); return; }
         if (!result.ok()) {
+            password.fill(QChar(u'\0'));
             api_.clearToken();
             QMessageBox::warning(this, QStringLiteral("Сессия"), result.error);
             return;
         }
         myId_ = idFrom(result.data, "id");
         myLogin_ = idFrom(result.data, "login");
-        if (myId_.isEmpty()) { api_.clearToken(); return; }
+        QString historyError;
+        const bool opened = historyStore_.openAccount(myId_, password, &historyError);
+        password.fill(QChar(u'\0'));
+        if (!opened) {
+            api_.clearToken();
+            myId_.clear();
+            myLogin_.clear();
+            QMessageBox::critical(this, QStringLiteral("Защищённая история"),
+                QStringLiteral("Не удалось открыть локальную историю. Вход отменён, "
+                               "чтобы не потерять переписку.\n") + historyError);
+            return;
+        }
         accountTitle_->setText(QStringLiteral("HyroGramm  •  @") + myLogin_);
         pages_->setCurrentIndex(1);
-        notice(QStringLiteral("Вы вошли как @%1. Для переписки откройте комнату.").arg(myLogin_));
+        notice(QStringLiteral("История зашифрована в SQLite. Вы вошли как @%1.").arg(myLogin_));
         refreshAll();
     });
 }
@@ -347,6 +377,8 @@ void MainWindow::logout() {
     undecryptablePackets_.clear();
     publishedRoomKeys_.clear();
     roomHistory_.clear();
+    historyLoaded_.clear();
+    historyStore_.close();
     roomPackets_.clear();
     roomCompleted_.clear();
     api_.post(QStringLiteral("/api/auth/logout"), {}, [](const ApiResponse&){});
@@ -535,6 +567,7 @@ void MainWindow::resetRoomState() {
     completed_.clear();
     outbound_.clear();
     outboundText_.clear();
+    outboundPacketId_.clear();
     outboundIndex_ = 0;
     outboundRetries_ = 0;
     sending_ = false;
@@ -561,8 +594,43 @@ void MainWindow::dropCachedRoom(const QString& id) {
     undecryptablePackets_.remove(id);
     publishedRoomKeys_.remove(id);
     roomHistory_.remove(id);
+    historyLoaded_.remove(id); // Local SQLite copy remains until explicitly deleted.
     roomPackets_.remove(id);
     roomCompleted_.remove(id);
+}
+
+void MainWindow::disconnectRoom(const QString& id) {
+    if (id.isEmpty() || leaving_ || (id == roomId_ && sending_)) {
+        notice(QStringLiteral("Не удалось отключиться: идёт другая операция."), true);
+        return;
+    }
+    const quint64 account = accountVersion_;
+    api_.post(QStringLiteral("/api/rooms/") + id + QStringLiteral("/leave"), {},
+              [this, id, account](const ApiResponse& response) {
+        if (account != accountVersion_) return;
+        if (!response.ok()) {
+            notice(response.error, true);
+            return;
+        }
+        if (id == roomId_) {
+            archiveActiveKey();
+            resetRoomState();
+        } else {
+            const auto old = roomCrypto_.value(id);
+            if (old && old->ready()) {
+                auto& archive = previousRoomKeys_[id];
+                archive.append(PreviousKey{roomEpoch_.value(id), old});
+                while (archive.size() > 4) archive.removeFirst();
+            }
+        }
+        roomCrypto_.remove(id);
+        roomEpoch_.remove(id);
+        publishedRoomKeys_.remove(id);
+        roomPackets_.remove(id);
+        roomCompleted_.remove(id);
+        // Deleting an active DH session is not deletion of its saved history.
+        notice(QStringLiteral("Отключились от комнаты #%1. Кликните по ней для повторного входа.").arg(id));
+    });
 }
 
 void MainWindow::openRoom(const QJsonObject& room) {
@@ -589,7 +657,10 @@ void MainWindow::openRoom(const QJsonObject& room) {
     completed_ = roomCompleted_.take(nextId);
     roomTitle_->setText(QStringLiteral("Комната #%1 • %2 / %3 / %4")
                          .arg(roomId_, options_.cipher, options_.mode, options_.padding));
-    renderRoomHistory();
+    if (!renderRoomHistory()) {
+        resetRoomState();
+        return; // Never continue with a room whose saved history fails integrity checks.
+    }
     discardButton_->setEnabled(!undecryptablePackets_.value(roomId_).isEmpty());
     keyStatus_->setText(QStringLiteral("Проверяем DH-сеанс комнаты…"));
     closeButton_->setEnabled(true);
@@ -807,16 +878,48 @@ void MainWindow::renderMessage(const ChatLine& entry) {
     chat_->verticalScrollBar()->setValue(chat_->verticalScrollBar()->maximum());
 }
 
-void MainWindow::renderRoomHistory() {
+bool MainWindow::renderRoomHistory() {
     chat_->clear();
+    if (!historyLoaded_.contains(roomId_) && historyStore_.isOpen()) {
+        QVector<StoredMessage> stored;
+        QString error;
+        if (!historyStore_.loadRoom(roomId_, &stored, &error)) {
+            notice(QStringLiteral("Не удалось загрузить локальную историю: ") + error, true);
+            sendButton_->setEnabled(false);
+            return false;
+        }
+        auto& history = roomHistory_[roomId_];
+        history.clear();
+        for (const auto& entry : stored)
+            history.append(ChatLine{entry.author, entry.body, entry.timestamp, entry.outgoing});
+        historyLoaded_.insert(roomId_);
+    }
     for (const auto& item : roomHistory_.value(roomId_)) renderMessage(item);
+    return true;
 }
 
-void MainWindow::appendMessage(const QString& who, const QString& body, bool outgoing) {
-    if (roomId_.isEmpty()) return;
-    ChatLine line{who, body, QDateTime::currentDateTime().toString(QStringLiteral("HH:mm:ss")), outgoing};
+bool MainWindow::appendMessage(const QString& who, const QString& body, bool outgoing,
+                               const QString& messageId) {
+    if (roomId_.isEmpty()) return false;
+    const QString timestamp = QDateTime::currentDateTime().toString(QStringLiteral("HH:mm:ss"));
+    if (who != QStringLiteral("Система")) {
+        if (!historyStore_.isOpen() || messageId.isEmpty()) {
+            notice(QStringLiteral("SQLite недоступна: сообщение не сохранено."), true);
+            return false;
+        }
+        QString error;
+        bool inserted = false;
+        const StoredMessage record{roomId_, messageId, who, body, timestamp, outgoing};
+        if (!historyStore_.save(record, &inserted, &error)) {
+            notice(QStringLiteral("Ошибка сохранения в SQLite: ") + error, true);
+            return false;
+        }
+        if (!inserted) return true; // Duplicate packet: acknowledge, but don't display twice.
+    }
+    const ChatLine line{who, body, timestamp, outgoing};
     roomHistory_[roomId_].append(line);
     renderMessage(line);
+    return true;
 }
 
 void MainWindow::sendMessage() {
@@ -827,6 +930,7 @@ void MainWindow::sendMessage() {
         const QByteArray packet = crypto_->sealText(body, options_);
         const QString id = QUuid::createUuid().toString(QUuid::WithoutBraces);
         outbound_ = ChatCrypto::fragmentPacket(packet, id);
+        outboundPacketId_ = id;
         outboundText_ = body;
         outboundIndex_ = 0;
         outboundRetries_ = 0;
@@ -845,11 +949,16 @@ void MainWindow::sendNextFragment() {
         sending_ = false;
         sendButton_->setEnabled(crypto_->ready());
         compose_->setEnabled(true);
-        appendMessage(QStringLiteral("Вы"), outboundText_, true);
-        compose_->clear();
-        notice(QStringLiteral("Фрагменты приняты транспортом (доставка получателю ещё не подтверждена)."));
+        const bool saved = appendMessage(QStringLiteral("Вы"), outboundText_, true,
+                                         outboundPacketId_);
+        if (saved) {
+            compose_->clear();
+            notice(QStringLiteral("Сообщение сохранено локально; фрагменты переданы транспорту "
+                                  "(доставка пока не подтверждена)."));
+        }
         outbound_.clear();
         outboundText_.clear();
+        outboundPacketId_.clear();
         return;
     }
     const quint64 version = roomVersion_;
@@ -983,12 +1092,14 @@ void MainWindow::receiveFragment(const QJsonObject& obj) {
         QStringList receipts;
         for (auto it = pending.receipts.cbegin(); it != pending.receipts.cend(); ++it)
             receipts.append(it.value());
+        // Never ACK or mark a packet complete before its plaintext has been
+        // durably stored as authenticated, encrypted local history.
+        if (!appendMessage(QStringLiteral("Собеседник"), plaintext, false, id)) return;
         packets_.remove(id);
         undecryptablePackets_[roomId_].remove(id);
         discardButton_->setEnabled(!undecryptablePackets_.value(roomId_).isEmpty());
         if (completed_.size() >= 512) completed_.clear();
         completed_.insert(id);
-        appendMessage(QStringLiteral("Собеседник"), plaintext, false);
         if (matchedEpoch != sessionEpoch_)
             notice(QStringLiteral("Получено запоздавшее сообщение из предыдущего DH-сеанса."));
         for (const QString& receiptId : receipts) acknowledge(receiptId);
