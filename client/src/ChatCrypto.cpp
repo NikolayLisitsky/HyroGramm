@@ -98,17 +98,39 @@ QByteArray ChatCrypto::sealText(const QString& text, const RoomOptions& options)
                                             messageOptions(options), bytes(context_)));
 }
 
-QString ChatCrypto::openText(const QByteArray& packet, const RoomOptions& options) const {
-    if (!ready() || packet.size() < 89 || packet.size() > 256 * 1024)
+QByteArray ChatCrypto::sealAttachment(const AttachmentPayload& file,
+                                       const RoomOptions& options) const {
+    if (!ready()) throw std::runtime_error("Peer key not available yet");
+    const QByteArray data = AttachmentCodec::encode(file);
+    return toQt(crypto::SecureMessage::seal(bytes(data), sessionKey_,
+                                            messageOptions(options), bytes(context_)));
+}
+
+OpenedChatPacket ChatCrypto::openPacket(const QByteArray& packet,
+                                        const RoomOptions& options) const {
+    if (!ready() || packet.size() < 89 || packet.size() > AttachmentCodec::maxSealedBytes)
         throw std::runtime_error("Invalid received encrypted packet");
     const auto opened = crypto::SecureMessage::open(bytes(packet), sessionKey_, bytes(context_));
     if (!sameOptions(opened.options, messageOptions(options)))
         throw std::runtime_error("Cipher, mode or padding mismatch");
     const QByteArray plaintext = toQt(opened.plaintext);
-    if (plaintext.isEmpty() || plaintext.size() > maxTextBytes ||
-        QString::fromUtf8(plaintext).toUtf8() != plaintext)
-        throw std::runtime_error("Plaintext is not valid UTF-8 text");
-    return QString::fromUtf8(plaintext);
+    OpenedChatPacket result;
+    if (AttachmentCodec::isAttachment(plaintext)) {
+        result.isAttachment = true;
+        result.attachment = AttachmentCodec::decode(plaintext);
+    } else {
+        if (plaintext.isEmpty() || plaintext.size() > maxTextBytes ||
+            QString::fromUtf8(plaintext).toUtf8() != plaintext)
+            throw std::runtime_error("Plaintext is not valid UTF-8 text");
+        result.text = QString::fromUtf8(plaintext);
+    }
+    return result;
+}
+
+QString ChatCrypto::openText(const QByteArray& packet, const RoomOptions& options) const {
+    auto result = openPacket(packet, options);
+    if (result.isAttachment) throw std::runtime_error("Expected text but received attachment");
+    return result.text;
 }
 
 QByteArray ChatCrypto::expectedContext(const QString& roomId,
@@ -130,7 +152,7 @@ QByteArray ChatCrypto::expectedContext(const QString& roomId,
 
 QList<QJsonObject> ChatCrypto::fragmentPacket(const QByteArray& packet,
                                              const QString& packetId) {
-    if (packet.isEmpty() || packet.size() > 256 * 1024 || QUuid(packetId).isNull())
+    if (packet.isEmpty() || packet.size() > AttachmentCodec::maxSealedBytes || QUuid(packetId).isNull())
         throw std::invalid_argument("Invalid encrypted packet or packet ID");
     QList<QJsonObject> fragments;
     const int total = int((packet.size() + chunkBytes - 1) / chunkBytes);

@@ -30,7 +30,7 @@ inline bool decodeFragmentInput(const QByteArray& body, FragmentInput* out) {
     const QJsonValue count = o.value(QStringLiteral("total"));
     if (QUuid(id).isNull() || !idx.isDouble() || !count.isDouble()) return false;
     const int i = idx.toInt(-1), n = count.toInt(0);
-    if (i < 0 || n <= 0 || n > 1024 || i >= n ||
+    if (i < 0 || n <= 0 || n > 1280 || i >= n ||
         i != idx.toDouble() || n != count.toDouble()) return false;
     const QJsonValue base64 = o.value(QStringLiteral("ciphertext_base64"));
     if (!base64.isString()) return false;

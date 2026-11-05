@@ -56,3 +56,10 @@ ctest --test-dir build --output-on-failure
 - Пояснительная записка и защита.
 
 Python не используется для самого приложения. Запуск через Python не требуется.
+
+
+## Stage 11 — files and images
+
+Qt clients can send and receive encrypted file attachments (8 MiB maximum), show
+image previews, and export received files. SQLite saves attachments encrypted
+per account. See [docs/19_file_attachments.md](docs/19_file_attachments.md).

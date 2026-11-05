@@ -23,7 +23,9 @@ int main(int argc, char** argv) {
     auto wrong = good;
     wrong["index"] = 2;
     assert(!decodeFragmentInput(encoded(wrong), &f));
-    wrong = good; wrong["total"] = 1025;
+    wrong = good; wrong["total"] = 1280;
+    assert(decodeFragmentInput(encoded(wrong), &f));
+    wrong = good; wrong["total"] = 1281;
     assert(!decodeFragmentInput(encoded(wrong), &f));
     wrong = good; wrong["packet_id"] = "not-a-uuid";
     assert(!decodeFragmentInput(encoded(wrong), &f));

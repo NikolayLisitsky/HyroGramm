@@ -1,6 +1,7 @@
 #pragma once
 
 #include "DiffieHellman.h"
+#include "AttachmentCodec.h"
 #include "SecureMessage.h"
 
 #include <QByteArray>
@@ -19,6 +20,12 @@ struct RoomOptions {
 
 // The DH identity is NOT authenticated by the current server. The app must
 // remain a localhost-only educational prototype until this is addressed.
+struct OpenedChatPacket {
+    bool isAttachment = false;
+    QString text;
+    AttachmentPayload attachment;
+};
+
 class ChatCrypto final {
 public:
     ChatCrypto() = default;
@@ -34,6 +41,10 @@ public:
     [[nodiscard]] QString peerFingerprint() const { return peerFingerprint_; }
     [[nodiscard]] QByteArray sealText(const QString& text, const RoomOptions& options) const;
     [[nodiscard]] QString openText(const QByteArray& packet, const RoomOptions& options) const;
+    [[nodiscard]] QByteArray sealAttachment(const AttachmentPayload& file,
+                                            const RoomOptions& options) const;
+    [[nodiscard]] OpenedChatPacket openPacket(const QByteArray& packet,
+                                             const RoomOptions& options) const;
 
     static QByteArray expectedContext(const QString& roomId,
                                       const QString& creatorId, const QString& peerId,

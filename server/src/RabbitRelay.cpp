@@ -75,7 +75,7 @@ void RabbitRelay::onReady(AMQP::Connection*) {
         lastError_ = QString::fromUtf8(message);
         scheduleReconnect();
     });
-    channel_->setQos(32);
+    channel_->setQos(1536); // enough unacked 48-KiB chunks for a 50-MiB encrypted attachment
     channel_->onReady([this] {
         ready_ = true;
         qInfo() << "RabbitMQ AMQP channel ready";
@@ -117,6 +117,7 @@ void RabbitRelay::scheduleReconnect() {
         connection_.reset();
         incoming_.clear();
         deliveries_.clear(); // unacked messages will be redelivered by RabbitMQ
+        pendingOffsets_.clear();
         declaring_.clear();
         declared_.clear();
         subscribing_.clear();
@@ -220,13 +221,23 @@ void RabbitRelay::receive(const QString& queue, const AMQP::Message& message,
 QJsonArray RabbitRelay::pending(qint64 roomId, qint64 recipientId, int limit) const {
     QJsonArray result;
     if (!ready()) return result;
-    const auto list = deliveries_.value(queueName(roomId, recipientId));
-    for (const auto& item : list) {
-        if (result.size() >= std::clamp(limit, 1, 32)) break;
+    const QString queue = queueName(roomId, recipientId);
+    const auto it = deliveries_.constFind(queue);
+    if (it == deliveries_.cend() || it.value().isEmpty()) return result;
+    const auto& list = it.value();
+    // Round-robin reads: no fragment can be ACKed until all fragments of its
+    // authenticated packet arrive. Always returning the first 16 would
+    // deadlock transfers larger than 16 pieces.
+    const qsizetype count = list.size();
+    const qsizetype start = pendingOffsets_.value(queue) % count;
+    const qsizetype batch = std::min(qsizetype(std::clamp(limit, 1, 32)), count);
+    for (qsizetype i = 0; i < batch; ++i) {
+        const auto& item = list.at((start + i) % count);
         QJsonObject object = item.fragment;
         object.insert(QStringLiteral("receipt_id"), item.receiptId);
         result.append(object);
     }
+    pendingOffsets_.insert(queue, (start + batch) % count);
     return result;
 }
 
@@ -248,6 +259,7 @@ bool RabbitRelay::acknowledge(qint64 roomId, qint64 recipientId,
 
 void RabbitRelay::purgeLocal(const QString& queue) {
     deliveries_.remove(queue);
+    pendingOffsets_.remove(queue);
     declaring_.remove(queue);
     declared_.remove(queue);
     subscribing_.remove(queue);

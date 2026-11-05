@@ -1,5 +1,7 @@
 #pragma once
 
+#include "AttachmentCodec.h"
+
 #include <QByteArray>
 #include <QSqlDatabase>
 #include <QString>
@@ -16,6 +18,8 @@ struct StoredMessage {
     QString body;
     QString timestamp;
     bool outgoing = false;
+    QString attachmentName;  // empty for legacy text messages
+    QString attachmentMime;
 };
 
 // Local SQLite message cache. Only opaque, authenticated ciphertext is stored
@@ -41,6 +45,12 @@ public:
     [[nodiscard]] bool save(const StoredMessage& message, bool* inserted, QString* error);
     [[nodiscard]] bool loadRoom(const QString& roomId, QVector<StoredMessage>* messages,
                                 QString* error);
+    // Save the visible message and encrypted file bytes in one SQLite transaction.
+    [[nodiscard]] bool saveAttachment(const StoredMessage& message,
+                                      const AttachmentPayload& attachment,
+                                      bool* inserted, QString* error);
+    [[nodiscard]] bool loadAttachment(const QString& roomId, const QString& messageId,
+                                      AttachmentPayload* attachment, QString* error);
 
 private:
     [[nodiscard]] QByteArray encrypt(const QByteArray& plaintext) const;

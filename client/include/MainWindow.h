@@ -4,6 +4,7 @@
 #include "ChatCrypto.h"
 #include "LocalHistoryStore.h"
 
+#include <QDateTime>
 #include <QHash>
 #include <QJsonObject>
 #include <QList>
@@ -12,6 +13,7 @@
 #include <QSharedPointer>
 #include <QStringList>
 #include <QTimer>
+#include <QUrl>
 #include <QVector>
 
 class QCheckBox;
@@ -37,6 +39,9 @@ private:
         QString body;
         QString timestamp;
         bool outgoing = false;
+        QString messageId;
+        QString attachmentName;
+        QString attachmentMime;
     };
 
     // Previous DH generations remain available in this process so delayed
@@ -44,6 +49,12 @@ private:
     struct PreviousKey {
         QString epoch;
         QSharedPointer<ChatCrypto> crypto;
+    };
+
+    struct PendingAck {
+        QString roomId;
+        QString receiptId;
+        int retries = 0;
     };
 
     struct PendingPacket {
@@ -80,8 +91,15 @@ private:
     void pollFragments();
     void receiveFragment(const QJsonObject& fragment);
     void acknowledge(const QString& receipt);
+    void processAckQueue();
     void sendMessage();
+    void sendSelectedFile();
+    void attachFile();
+    void clearStagedAttachment();
+    void saveAttachmentFromChat(const QUrl& url);
     void sendNextFragment();
+    bool appendAttachmentMessage(const QString& who, const AttachmentPayload& attachment,
+                                 bool outgoing, const QString& messageId);
     bool appendMessage(const QString& who, const QString& body, bool outgoing,
                        const QString& messageId = {});
     void renderMessage(const ChatLine& entry);
@@ -123,6 +141,10 @@ private:
     QTextBrowser* chat_ = nullptr;
     QTextEdit* compose_ = nullptr;
     QPushButton* sendButton_ = nullptr;
+    QPushButton* attachButton_ = nullptr;
+    QWidget* selectedFileBar_ = nullptr;
+    QLabel* selectedFileLabel_ = nullptr;
+    QPushButton* removeFileButton_ = nullptr;
     QPushButton* closeButton_ = nullptr;
     QPushButton* discardButton_ = nullptr;
 
@@ -146,10 +168,18 @@ private:
     QList<QJsonObject> outbound_;
     QString outboundText_;
     QString outboundPacketId_;
+    QString stagedAttachmentPath_;
+    qint64 stagedAttachmentSize_ = -1;
+    QDateTime stagedAttachmentModified_;
+    bool outboundIsAttachment_ = false;
+    AttachmentPayload outboundAttachment_;
     int outboundIndex_ = 0;
     int outboundRetries_ = 0;
     QHash<QString, PendingPacket> packets_;
     QSet<QString> completed_;
+    QList<PendingAck> ackQueue_;
+    QSet<QString> queuedAckIds_;
+    bool ackBusy_ = false;
 };
 
 } // namespace hyro::client

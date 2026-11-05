@@ -20,7 +20,7 @@
 namespace hyro::client {
 namespace {
 constexpr char kVerifier[] = "HyroGramm local-history verifier v1";
-constexpr int kMaxBody = 512 * 1024;
+constexpr int kMaxBody = int(AttachmentCodec::maxFileBytes + 4096);
 
 bool fail(QString* error, const QString& description) {
     if (error) *error = description;
@@ -36,7 +36,8 @@ QByteArray serialized(const StoredMessage& message) {
     return QJsonDocument(QJsonObject{
         {"v", 1}, {"room", message.roomId}, {"id", message.messageId},
         {"author", message.author}, {"text", message.body},
-        {"timestamp", message.timestamp}, {"outgoing", message.outgoing}
+        {"timestamp", message.timestamp}, {"outgoing", message.outgoing},
+        {"filename", message.attachmentName}, {"mime", message.attachmentMime}
     }).toJson(QJsonDocument::Compact);
 }
 
@@ -53,6 +54,11 @@ bool parseMessage(const QByteArray& plaintext, const QString& roomId,
         !obj.value(QStringLiteral("text")).isString() ||
         !obj.value(QStringLiteral("timestamp")).isString() ||
         !obj.value(QStringLiteral("author")).isString()) return false;
+    const QString filename = obj.value(QStringLiteral("filename")).toString();
+    const QString mime = obj.value(QStringLiteral("mime")).toString();
+    if (filename.isEmpty() != mime.isEmpty() ||
+        (!filename.isEmpty() && (!AttachmentCodec::validFilename(filename) ||
+                                 !AttachmentCodec::validMime(mime)))) return false;
     if (result) {
         result->roomId = roomId;
         result->messageId = messageId;
@@ -60,6 +66,8 @@ bool parseMessage(const QByteArray& plaintext, const QString& roomId,
         result->body = obj.value(QStringLiteral("text")).toString();
         result->timestamp = obj.value(QStringLiteral("timestamp")).toString();
         result->outgoing = obj.value(QStringLiteral("outgoing")).toBool();
+        result->attachmentName = filename;
+        result->attachmentMime = mime;
     }
     return true;
 }
@@ -216,7 +224,11 @@ bool LocalHistoryStore::openAccount(const QString& accountId, const QString& pas
             "room_id TEXT NOT NULL, message_id TEXT NOT NULL, payload BLOB NOT NULL, "
             "UNIQUE(room_id, message_id))")) &&
             q.exec(QStringLiteral(
-            "CREATE INDEX IF NOT EXISTS messages_room_seq ON messages(room_id, seq)"));
+            "CREATE INDEX IF NOT EXISTS messages_room_seq ON messages(room_id, seq)")) &&
+            q.exec(QStringLiteral(
+            "CREATE TABLE IF NOT EXISTS attachments("
+            "room_id TEXT NOT NULL, message_id TEXT NOT NULL, payload BLOB NOT NULL, "
+            "PRIMARY KEY(room_id, message_id))"));
         if (!created && error) *error = q.lastError().text();
     }
     if (!created || !initializeKey(password, error)) { close(); return false; }
@@ -258,8 +270,107 @@ bool LocalHistoryStore::save(const StoredMessage& message, bool* inserted, QStri
         !parseMessage(oldPlain, message.roomId, message.messageId, &old))
         return fail(error, QStringLiteral("История: не удалось проверить существующую запись."));
     if (old.author != message.author || old.body != message.body ||
-        old.outgoing != message.outgoing)
+        old.outgoing != message.outgoing ||
+        old.attachmentName != message.attachmentName ||
+        old.attachmentMime != message.attachmentMime)
         return fail(error, QStringLiteral("История: конфликт идентификатора сообщения."));
+    return true;
+}
+
+namespace {
+QByteArray attachmentBinding(const QString& room, const QString& message) {
+    return QByteArray("HYRO-LOCAL-ATT1\n") + room.toUtf8() + '\n' + message.toUtf8() + '\n';
+}
+}
+
+bool LocalHistoryStore::saveAttachment(const StoredMessage& message,
+                                       const AttachmentPayload& attachment,
+                                       bool* inserted, QString* error) {
+    if (inserted) *inserted = false;
+    if (!isOpen() || !AttachmentCodec::validFilename(attachment.filename) ||
+        !AttachmentCodec::validMime(attachment.mimeType) ||
+        attachment.content.size() > AttachmentCodec::maxFileBytes ||
+        message.attachmentName != attachment.filename ||
+        message.attachmentMime != attachment.mimeType ||
+        message.body != (attachment.caption.isEmpty()
+            ? QStringLiteral("📎 ") + attachment.filename : attachment.caption))
+        return fail(error, QStringLiteral("Некорректное вложение."));
+    const QByteArray plain = attachmentBinding(message.roomId, message.messageId) + attachment.content;
+    const QByteArray sealed = encrypt(plain);
+    if (sealed.isEmpty()) return fail(error, QStringLiteral("Ошибка шифрования вложения."));
+    if (!database_.transaction()) return fail(error, database_.lastError().text());
+    bool messageInserted = false;
+    if (!save(message, &messageInserted, error)) { database_.rollback(); return false; }
+    QSqlQuery q(database_);
+    if (!q.prepare(QStringLiteral(
+            "INSERT OR IGNORE INTO attachments(room_id, message_id, payload) "
+            "VALUES(:room, :message, :payload)"))) {
+        database_.rollback(); return fail(error, q.lastError().text());
+    }
+    q.bindValue(QStringLiteral(":room"), message.roomId);
+    q.bindValue(QStringLiteral(":message"), message.messageId);
+    q.bindValue(QStringLiteral(":payload"), sealed);
+    if (!q.exec()) { database_.rollback(); return fail(error, q.lastError().text()); }
+    const bool fileInserted = q.numRowsAffected() == 1;
+    if (fileInserted != messageInserted) {
+        database_.rollback();
+        return fail(error, QStringLiteral("Неконсистентная история вложений."));
+    }
+    if (!fileInserted) {
+        QSqlQuery existing(database_);
+        if (!existing.prepare(QStringLiteral(
+                "SELECT payload FROM attachments WHERE room_id=:room AND message_id=:message"))) {
+            database_.rollback(); return fail(error, existing.lastError().text());
+        }
+        existing.bindValue(QStringLiteral(":room"), message.roomId);
+        existing.bindValue(QStringLiteral(":message"), message.messageId);
+        if (!existing.exec() || !existing.next()) {
+            database_.rollback(); return fail(error, QStringLiteral("Вложение-дубликат не найдено."));
+        }
+        QByteArray old;
+        if (!decrypt(existing.value(0).toByteArray(), &old) || old != plain) {
+            database_.rollback();
+            return fail(error, QStringLiteral("Конфликт идентификатора вложения."));
+        }
+    }
+    if (!database_.commit()) {
+        database_.rollback(); return fail(error, database_.lastError().text());
+    }
+    if (inserted) *inserted = messageInserted;
+    return true;
+}
+
+bool LocalHistoryStore::loadAttachment(const QString& roomId, const QString& messageId,
+                                       AttachmentPayload* attachment, QString* error) {
+    if (!attachment || !isOpen() || !validId(roomId) || messageId.isEmpty())
+        return fail(error, QStringLiteral("Некорректный запрос вложения."));
+    QSqlQuery q(database_);
+    if (!q.prepare(QStringLiteral(
+            "SELECT m.payload, a.payload FROM messages m JOIN attachments a "
+            "ON m.room_id=a.room_id AND m.message_id=a.message_id "
+            "WHERE m.room_id=:room AND m.message_id=:message")))
+        return fail(error, q.lastError().text());
+    q.bindValue(QStringLiteral(":room"), roomId);
+    q.bindValue(QStringLiteral(":message"), messageId);
+    if (!q.exec() || !q.next()) return fail(error, QStringLiteral("Вложение не найдено."));
+    QByteArray messagePlain, filePlain;
+    StoredMessage message;
+    if (!decrypt(q.value(0).toByteArray(), &messagePlain) ||
+        !parseMessage(messagePlain, roomId, messageId, &message) ||
+        !decrypt(q.value(1).toByteArray(), &filePlain))
+        return fail(error, QStringLiteral("Повреждена запись вложения."));
+    const QByteArray prefix = attachmentBinding(roomId, messageId);
+    if (!filePlain.startsWith(prefix) || message.attachmentName.isEmpty())
+        return fail(error, QStringLiteral("Проверка привязки вложения не пройдена."));
+    attachment->filename = message.attachmentName;
+    attachment->mimeType = message.attachmentMime;
+    const QString legacyLabel = QStringLiteral("📎 ") + message.attachmentName;
+    attachment->caption = message.body == legacyLabel ? QString() : message.body;
+    attachment->content = filePlain.mid(prefix.size());
+    if (attachment->content.size() > AttachmentCodec::maxFileBytes) {
+        *attachment = {};
+        return fail(error, QStringLiteral("Вложение превышает допустимый размер."));
+    }
     return true;
 }
 

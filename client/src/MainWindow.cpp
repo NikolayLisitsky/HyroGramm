@@ -3,6 +3,14 @@
 #include <QCheckBox>
 #include <QComboBox>
 #include <QDateTime>
+#include <QBuffer>
+#include <QDir>
+#include <QFile>
+#include <QFileDialog>
+#include <QFileInfo>
+#include <QImageReader>
+#include <QMimeDatabase>
+#include <QTextDocument>
 #include <QDialog>
 #include <QFormLayout>
 #include <QHBoxLayout>
@@ -10,11 +18,13 @@
 #include <QJsonDocument>
 #include <QLabel>
 #include <QLineEdit>
+#include <QLocale>
 #include <QListWidget>
 #include <QMenu>
 #include <QMessageBox>
 #include <QPushButton>
 #include <QScrollBar>
+#include <QSaveFile>
 #include <QSignalBlocker>
 #include <QSplitter>
 #include <QStackedWidget>
@@ -253,16 +263,37 @@ void MainWindow::buildUi() {
     rightLayout->addWidget(caution);
     chat_ = new QTextBrowser;
     chat_->setOpenExternalLinks(false);
+    chat_->setOpenLinks(false);
+    connect(chat_, &QTextBrowser::anchorClicked, this, &MainWindow::saveAttachmentFromChat);
     rightLayout->addWidget(chat_, 1);
     compose_ = new QTextEdit;
     compose_->setPlaceholderText(QStringLiteral("Введите сообщение…"));
     compose_->setMaximumHeight(100);
     auto* composeRow = new QHBoxLayout;
     sendButton_ = new QPushButton(QStringLiteral("Отправить"));
+    attachButton_ = new QPushButton(QStringLiteral("📎 Файл"));
+    attachButton_->setToolTip(QStringLiteral("Прикрепить файл до 50 МиБ; отправка только по кнопке «Отправить»"));
+    composeRow->addWidget(attachButton_);
     composeRow->addWidget(compose_, 1);
     composeRow->addWidget(sendButton_);
+
+    // The file picker stages an attachment only. No network or encryption work
+    // starts until the user explicitly presses the regular Send button.
+    selectedFileBar_ = new QWidget;
+    auto* selectedFileLayout = new QHBoxLayout(selectedFileBar_);
+    selectedFileLayout->setContentsMargins(10, 4, 10, 4);
+    selectedFileLabel_ = new QLabel;
+    selectedFileLabel_->setTextInteractionFlags(Qt::TextSelectableByMouse);
+    removeFileButton_ = new QPushButton(QStringLiteral("Убрать ✕"));
+    removeFileButton_->setToolTip(QStringLiteral("Убрать прикреплённый файл без отправки"));
+    selectedFileLayout->addWidget(selectedFileLabel_, 1);
+    selectedFileLayout->addWidget(removeFileButton_);
+    selectedFileBar_->hide();
+    rightLayout->addWidget(selectedFileBar_);
     rightLayout->addLayout(composeRow);
     connect(sendButton_, &QPushButton::clicked, this, &MainWindow::sendMessage);
+    connect(attachButton_, &QPushButton::clicked, this, &MainWindow::attachFile);
+    connect(removeFileButton_, &QPushButton::clicked, this, &MainWindow::clearStagedAttachment);
     splitter->addWidget(right);
     splitter->setStretchFactor(0, 0);
     splitter->setStretchFactor(1, 1);
@@ -272,6 +303,7 @@ void MainWindow::buildUi() {
     dashLayout->addWidget(statusLabel_);
     pages_->addWidget(dashboard);
     sendButton_->setEnabled(false);
+    attachButton_->setEnabled(false);
     compose_->setEnabled(true);
     closeButton_->setEnabled(false);
 }
@@ -368,6 +400,9 @@ void MainWindow::signedIn(const QString& token, QString password) {
 
 void MainWindow::logout() {
     ++accountVersion_;
+    ackQueue_.clear();
+    queuedAckIds_.clear();
+    ackBusy_ = false;
     resetRoomState();
     // Logging out invalidates the bearer token and its server DH sessions.
     // Local plaintext history and keys are scoped to this login only.
@@ -568,9 +603,13 @@ void MainWindow::resetRoomState() {
     outbound_.clear();
     outboundText_.clear();
     outboundPacketId_.clear();
+    sending_ = false;
+    clearStagedAttachment();
+    if (removeFileButton_) removeFileButton_->setEnabled(true);
+    outboundIsAttachment_ = false;
+    outboundAttachment_ = {};
     outboundIndex_ = 0;
     outboundRetries_ = 0;
-    sending_ = false;
     peerBusy_ = false;
     pollBusy_ = false;
     sessionBusy_ = false;
@@ -582,6 +621,7 @@ void MainWindow::resetRoomState() {
     keyStatus_->setText(QStringLiteral("Не подключено"));
     chat_->clear();  // Clear only the view; roomHistory_ remains untouched.
     sendButton_->setEnabled(false);
+    attachButton_->setEnabled(false);
     compose_->setEnabled(true);
     closeButton_->setEnabled(false);
     discardButton_->setEnabled(false);
@@ -697,6 +737,7 @@ void MainWindow::joinActiveRoom(quint64 version) {
             keyStatus_->setText(QStringLiteral("Сеансовый ключ сохранён для этой комнаты. "
                                                "Собеседник может не открывать чат."));
             sendButton_->setEnabled(true);
+            attachButton_->setEnabled(true);
             pollFragments();
         } else if (publishedRoomKeys_.contains(roomId_)) {
             keyStatus_->setText(QStringLiteral("Ожидание DH-ключа второго участника…"));
@@ -768,6 +809,7 @@ void MainWindow::rotateLocalKeys(const QString& epoch) {
     keyPublishing_ = false;
     sessionBusy_ = false;
     sendButton_->setEnabled(false);
+    attachButton_->setEnabled(false);
     compose_->setEnabled(true);
     appendMessage(QStringLiteral("Система"),
                   QStringLiteral("DH-сеанс обновлён. Предыдущий ключ временно сохранён "
@@ -831,6 +873,7 @@ void MainWindow::fetchPeerKey() {
                                                "Сверьте отпечаток вне чата! (личность пока не проверена)")
                                     .arg(crypto_->peerFingerprint()));
             sendButton_->setEnabled(true);
+            attachButton_->setEnabled(true);
             appendMessage(QStringLiteral("Система"),
                           QStringLiteral("DH завершён. Данные шифруются на этом компьютере, "
                                          "но личность второго участника не проверена."), false);
@@ -853,12 +896,14 @@ void MainWindow::closeRoom() {
     leaving_ = true;
     closeButton_->setEnabled(false);
     sendButton_->setEnabled(false);
+    attachButton_->setEnabled(false);
     api_.post(roomPath(QStringLiteral("/close")), {}, [this, version, closedRoom](const ApiResponse& response) {
         if (version != roomVersion_) return;
         leaving_ = false;
         if (!response.ok()) {
             closeButton_->setEnabled(true);
             sendButton_->setEnabled(crypto_->ready() && !sending_);
+            attachButton_->setEnabled(crypto_->ready() && !sending_);
             notice(response.error, true);
             return;
         }
@@ -871,11 +916,70 @@ void MainWindow::closeRoom() {
 
 void MainWindow::renderMessage(const ChatLine& entry) {
     const QString color = entry.outgoing ? QStringLiteral("#9ac4ff") : QStringLiteral("#aee3cf");
-    const QString escaped = entry.body.toHtmlEscaped().replace(u'\n', QStringLiteral("<br>"));
+    QString html = entry.body.toHtmlEscaped().replace(u'\n', QStringLiteral("<br>"));
+    if (!entry.attachmentName.isEmpty()) {
+        html = QStringLiteral("📎 <b>%1</b> (%2)<br>")
+                   .arg(entry.attachmentName.toHtmlEscaped(), entry.attachmentMime.toHtmlEscaped());
+        const QString safeId = entry.messageId.toHtmlEscaped();
+        html += QStringLiteral("<a href='hyrofile:%1' style='color:#8cbfff'>Сохранить файл…</a>")
+                    .arg(safeId);
+        if (entry.attachmentMime.startsWith(QStringLiteral("image/"))) {
+            AttachmentPayload attachment;
+            QString err;
+            if (historyStore_.loadAttachment(roomId_, entry.messageId, &attachment, &err)) {
+                QBuffer buffer(&attachment.content);
+                if (buffer.open(QIODevice::ReadOnly)) {
+                    QImageReader reader(&buffer);
+                    const QSize dims = reader.size();
+                    if (dims.isValid() && dims.width() <= 8000 && dims.height() <= 8000 &&
+                        qint64(dims.width()) * dims.height() <= 20'000'000) {
+                        reader.setScaledSize(dims.scaled(QSize(420, 260), Qt::KeepAspectRatio));
+                        const QImage thumbnail = reader.read();
+                        if (!thumbnail.isNull()) {
+                            const QUrl resource(QStringLiteral("hyroimg:%1").arg(entry.messageId));
+                            chat_->document()->addResource(QTextDocument::ImageResource, resource, thumbnail);
+                            html += QStringLiteral("<br><img src='hyroimg:%1'>").arg(safeId);
+                        }
+                    }
+                }
+            }
+        }
+        const QString legacyLabel = QStringLiteral("📎 ") + entry.attachmentName;
+        if (!entry.body.isEmpty() && entry.body != legacyLabel)
+            html += QStringLiteral("<br><span>%1</span>")
+                        .arg(entry.body.toHtmlEscaped().replace(u'\n', QStringLiteral("<br>")));
+    }
     chat_->append(QStringLiteral("<p><span style='color:%1'><b>%2</b></span> "
-                                 "<span style='color:#8292a6'>%3</span><br>%4</p>")
-                      .arg(color, entry.who.toHtmlEscaped(), entry.timestamp.toHtmlEscaped(), escaped));
+                                  "<span style='color:#8292a6'>%3</span><br>%4</p>")
+                      .arg(color, entry.who.toHtmlEscaped(), entry.timestamp.toHtmlEscaped(), html));
     chat_->verticalScrollBar()->setValue(chat_->verticalScrollBar()->maximum());
+}
+
+void MainWindow::saveAttachmentFromChat(const QUrl& url) {
+    if (url.scheme() != QStringLiteral("hyrofile") || roomId_.isEmpty()) return;
+    const QString id = url.path();
+    if (QUuid(id).isNull()) return;
+    AttachmentPayload attachment;
+    QString error;
+    if (!historyStore_.loadAttachment(roomId_, id, &attachment, &error)) {
+        notice(QStringLiteral("Не удалось открыть вложение: ") + error, true);
+        return;
+    }
+    const QString destination = QFileDialog::getSaveFileName(
+        this, QStringLiteral("Сохранить вложение"),
+        QDir::home().filePath(attachment.filename));
+    if (destination.isEmpty()) return;
+    QSaveFile out(destination); // atomic replacement after confirmation in QFileDialog
+    if (!out.open(QIODevice::WriteOnly)) {
+        notice(QStringLiteral("Не удалось создать файл: ") + out.errorString(), true);
+        return;
+    }
+    if (out.write(attachment.content) != attachment.content.size() || !out.commit()) {
+        out.cancelWriting();
+        notice(QStringLiteral("Не удалось полностью записать файл."), true);
+        return;
+    }
+    notice(QStringLiteral("Вложение сохранено: ") + QFileInfo(destination).fileName());
 }
 
 bool MainWindow::renderRoomHistory() {
@@ -890,8 +994,10 @@ bool MainWindow::renderRoomHistory() {
         }
         auto& history = roomHistory_[roomId_];
         history.clear();
-        for (const auto& entry : stored)
-            history.append(ChatLine{entry.author, entry.body, entry.timestamp, entry.outgoing});
+        for (const auto& entry : stored) {
+            history.append(ChatLine{entry.author, entry.body, entry.timestamp, entry.outgoing,
+                                    entry.messageId, entry.attachmentName, entry.attachmentMime});
+        }
         historyLoaded_.insert(roomId_);
     }
     for (const auto& item : roomHistory_.value(roomId_)) renderMessage(item);
@@ -914,9 +1020,31 @@ bool MainWindow::appendMessage(const QString& who, const QString& body, bool out
             notice(QStringLiteral("Ошибка сохранения в SQLite: ") + error, true);
             return false;
         }
-        if (!inserted) return true; // Duplicate packet: acknowledge, but don't display twice.
+        if (!inserted) return true;
     }
-    const ChatLine line{who, body, timestamp, outgoing};
+    const ChatLine line{who, body, timestamp, outgoing, messageId};
+    roomHistory_[roomId_].append(line);
+    renderMessage(line);
+    return true;
+}
+
+bool MainWindow::appendAttachmentMessage(const QString& who, const AttachmentPayload& attachment,
+                                         bool outgoing, const QString& messageId) {
+    if (roomId_.isEmpty() || !historyStore_.isOpen() || messageId.isEmpty()) return false;
+    const QString timestamp = QDateTime::currentDateTime().toString(QStringLiteral("HH:mm:ss"));
+    const QString label = attachment.caption.isEmpty()
+        ? QStringLiteral("📎 ") + attachment.filename : attachment.caption;
+    const StoredMessage record{roomId_, messageId, who, label, timestamp, outgoing,
+                               attachment.filename, attachment.mimeType};
+    bool inserted = false;
+    QString error;
+    if (!historyStore_.saveAttachment(record, attachment, &inserted, &error)) {
+        notice(QStringLiteral("Не удалось сохранить вложение в SQLite: ") + error, true);
+        return false;
+    }
+    if (!inserted) return true;
+    const ChatLine line{who, label, timestamp, outgoing, messageId,
+                        attachment.filename, attachment.mimeType};
     roomHistory_[roomId_].append(line);
     renderMessage(line);
     return true;
@@ -924,6 +1052,10 @@ bool MainWindow::appendMessage(const QString& who, const QString& body, bool out
 
 void MainWindow::sendMessage() {
     if (!crypto_->ready() || sending_ || roomId_.isEmpty()) return;
+    if (!stagedAttachmentPath_.isEmpty()) {
+        sendSelectedFile(); // the current text becomes the attachment caption
+        return;
+    }
     const QString body = compose_->toPlainText();
     if (body.trimmed().isEmpty()) return;
     try {
@@ -931,12 +1063,106 @@ void MainWindow::sendMessage() {
         const QString id = QUuid::createUuid().toString(QUuid::WithoutBraces);
         outbound_ = ChatCrypto::fragmentPacket(packet, id);
         outboundPacketId_ = id;
+        outboundIsAttachment_ = false;
+        outboundAttachment_ = {};
         outboundText_ = body;
         outboundIndex_ = 0;
         outboundRetries_ = 0;
         sending_ = true;
         sendButton_->setEnabled(false);
+        attachButton_->setEnabled(false);
         compose_->setEnabled(false);
+        sendNextFragment();
+    } catch (const std::exception& e) {
+        notice(QString::fromUtf8(e.what()), true);
+    }
+}
+
+void MainWindow::clearStagedAttachment() {
+    if (sending_) return;
+    stagedAttachmentPath_.clear();
+    stagedAttachmentSize_ = -1;
+    stagedAttachmentModified_ = {};
+    if (selectedFileBar_) selectedFileBar_->hide();
+    if (selectedFileLabel_) selectedFileLabel_->clear();
+    if (removeFileButton_) removeFileButton_->setEnabled(true);
+    if (compose_) compose_->setEnabled(true);
+}
+
+void MainWindow::attachFile() {
+    if (roomId_.isEmpty() || !crypto_->ready() || sending_) return;
+    const QString path = QFileDialog::getOpenFileName(this, QStringLiteral("Прикрепить файл (до 50 МиБ)"));
+    if (path.isEmpty()) return;
+    const QFileInfo info(path);
+    if (!info.isFile() || !info.isReadable() || info.size() < 0 ||
+        info.size() > AttachmentCodec::maxFileBytes ||
+        !AttachmentCodec::validFilename(info.fileName())) {
+        notice(QStringLiteral("Недопустимый или недоступный файл (максимум 50 МиБ)."), true);
+        return;
+    }
+    stagedAttachmentPath_ = info.absoluteFilePath();
+    stagedAttachmentSize_ = info.size();
+    stagedAttachmentModified_ = info.lastModified();
+    selectedFileLabel_->setText(QStringLiteral("📎 %1 · %2 — нажмите «Отправить»")
+        .arg(info.fileName(), QLocale().formattedDataSize(info.size(), 1, QLocale::DataSizeIecFormat)));
+    selectedFileLabel_->setToolTip(stagedAttachmentPath_);
+    selectedFileBar_->show();
+    // Keep text editable: it is sent together with the file in one encrypted
+    // packet when the user presses the regular Send button.
+    compose_->setEnabled(true);
+    notice(QStringLiteral("Файл прикреплён. Можно добавить подпись; отправка только по «Отправить»."));
+}
+
+void MainWindow::sendSelectedFile() {
+    if (!crypto_->ready() || sending_ || roomId_.isEmpty() || stagedAttachmentPath_.isEmpty()) return;
+    const QFileInfo info(stagedAttachmentPath_);
+    if (!info.isFile() || !info.isReadable() || info.size() != stagedAttachmentSize_ ||
+        info.lastModified() != stagedAttachmentModified_ ||
+        info.size() > AttachmentCodec::maxFileBytes ||
+        !AttachmentCodec::validFilename(info.fileName())) {
+        notice(QStringLiteral("Файл изменился или больше не доступен. Прикрепите его заново."), true);
+        return;
+    }
+    QFile file(stagedAttachmentPath_);
+    if (!file.open(QIODevice::ReadOnly)) {
+        notice(QStringLiteral("Не удалось прочитать файл: ") + file.errorString(), true);
+        return;
+    }
+    AttachmentPayload attachment;
+    attachment.filename = info.fileName();
+    attachment.mimeType = QMimeDatabase().mimeTypeForFile(info, QMimeDatabase::MatchExtension).name();
+    if (!AttachmentCodec::validMime(attachment.mimeType))
+        attachment.mimeType = QStringLiteral("application/octet-stream");
+    const QString draftCaption = compose_->toPlainText();
+    if (draftCaption.toUtf8().size() > AttachmentCodec::maxCaptionBytes) {
+        notice(QStringLiteral("Подпись слишком длинная (максимум 128 КиБ в UTF-8)."), true);
+        return;
+    }
+    attachment.caption = draftCaption.trimmed().isEmpty() ? QString() : draftCaption;
+    attachment.content = file.read(AttachmentCodec::maxFileBytes + 1);
+    if (attachment.content.size() != stagedAttachmentSize_ ||
+        attachment.content.size() > AttachmentCodec::maxFileBytes ||
+        file.error() != QFileDevice::NoError || !file.atEnd()) {
+        notice(QStringLiteral("Ошибка чтения файла или он изменился во время чтения."), true);
+        return;
+    }
+    try {
+        const QByteArray packet = crypto_->sealAttachment(attachment, options_);
+        const QString id = QUuid::createUuid().toString(QUuid::WithoutBraces);
+        outbound_ = ChatCrypto::fragmentPacket(packet, id);
+        outboundPacketId_ = id;
+        outboundText_.clear();
+        outboundIsAttachment_ = true;
+        outboundAttachment_ = std::move(attachment);
+        outboundIndex_ = 0;
+        outboundRetries_ = 0;
+        sending_ = true;
+        sendButton_->setEnabled(false);
+        attachButton_->setEnabled(false);
+        removeFileButton_->setEnabled(false);
+        compose_->setEnabled(false);
+        notice(QStringLiteral("Передача файла %1: %2 фрагментов.")
+                   .arg(info.fileName()).arg(outbound_.size()));
         sendNextFragment();
     } catch (const std::exception& e) {
         notice(QString::fromUtf8(e.what()), true);
@@ -948,17 +1174,24 @@ void MainWindow::sendNextFragment() {
     if (outboundIndex_ >= outbound_.size()) {
         sending_ = false;
         sendButton_->setEnabled(crypto_->ready());
+        attachButton_->setEnabled(crypto_->ready());
+        removeFileButton_->setEnabled(true);
         compose_->setEnabled(true);
-        const bool saved = appendMessage(QStringLiteral("Вы"), outboundText_, true,
-                                         outboundPacketId_);
+        const bool saved = outboundIsAttachment_
+            ? appendAttachmentMessage(QStringLiteral("Вы"), outboundAttachment_, true,
+                                      outboundPacketId_)
+            : appendMessage(QStringLiteral("Вы"), outboundText_, true, outboundPacketId_);
         if (saved) {
+            if (outboundIsAttachment_) clearStagedAttachment();
             compose_->clear();
-            notice(QStringLiteral("Сообщение сохранено локально; фрагменты переданы транспорту "
-                                  "(доставка пока не подтверждена)."));
+            notice(QStringLiteral("Пакет сохранён в SQLite и передан транспорту. "
+                                  "Подтверждение доставки пока отсутствует."));
         }
         outbound_.clear();
         outboundText_.clear();
         outboundPacketId_.clear();
+        outboundAttachment_ = {};
+        outboundIsAttachment_ = false;
         return;
     }
     const quint64 version = roomVersion_;
@@ -970,6 +1203,8 @@ void MainWindow::sendNextFragment() {
             if (++outboundRetries_ > 12) {
                 sending_ = false;
                 sendButton_->setEnabled(crypto_->ready());
+                attachButton_->setEnabled(crypto_->ready());
+                removeFileButton_->setEnabled(true);
                 compose_->setEnabled(true);
                 notice(QStringLiteral("Очередь не готова. Часть фрагментов могла быть отправлена."), true);
                 return;
@@ -982,6 +1217,8 @@ void MainWindow::sendNextFragment() {
         if (!response.ok() || status != QStringLiteral("submitted_to_transport")) {
             sending_ = false;
             sendButton_->setEnabled(crypto_->ready());
+            attachButton_->setEnabled(crypto_->ready());
+            removeFileButton_->setEnabled(true);
             compose_->setEnabled(true);
             notice(QStringLiteral("Отправка остановлена: %1. Возможна частичная доставка.")
                        .arg(response.error.isEmpty() ? status : response.error), true);
@@ -1002,17 +1239,54 @@ void MainWindow::pollFragments() {
         pollBusy_ = false;
         if (response.status == 202) return;
         if (!response.ok()) { notice(response.error, true); return; }
-        for (const auto& item : response.data.value(QStringLiteral("fragments")).toArray())
+        const QJsonArray fragments = response.data.value(QStringLiteral("fragments")).toArray();
+        for (const auto& item : fragments)
             receiveFragment(item.toObject());
+        // Large encrypted files may take >1000 fragments. Fetch the next
+        // page promptly while reassembly is still in progress; idle chats
+        // keep the ordinary 1400-ms DH/session timer.
+        if (!fragments.isEmpty() && !packets_.isEmpty()) {
+            QTimer::singleShot(300, this, [this, version] {
+                if (roomVersion_ == version && !pollBusy_ && crypto_->ready())
+                    pollFragments();
+            });
+        }
     });
 }
 
 void MainWindow::acknowledge(const QString& receipt) {
-    if (roomId_.isEmpty() || QUuid(receipt).isNull()) return;
-    api_.post(roomPath(QStringLiteral("/fragments/") + receipt + QStringLiteral("/ack")), {},
-              [this](const ApiResponse& response) {
-        if (!response.ok() && response.status != 404)
-            notice(QStringLiteral("ACK: ") + response.error, true);
+    if (roomId_.isEmpty() || QUuid(receipt).isNull() || queuedAckIds_.contains(receipt)) return;
+    queuedAckIds_.insert(receipt);
+    ackQueue_.append(PendingAck{roomId_, receipt, 0});
+    processAckQueue();
+}
+
+void MainWindow::processAckQueue() {
+    if (ackBusy_ || ackQueue_.isEmpty() || !api_.authenticated()) return;
+    ackBusy_ = true;
+    const PendingAck ack = ackQueue_.first();
+    const quint64 account = accountVersion_;
+    const QString path = QStringLiteral("/api/rooms/") + ack.roomId
+                       + QStringLiteral("/fragments/") + ack.receiptId
+                       + QStringLiteral("/ack");
+    api_.post(path, {}, [this, account](const ApiResponse& response) {
+        if (account != accountVersion_) return;
+        ackBusy_ = false;
+        if (ackQueue_.isEmpty()) return;
+        if (response.ok() || response.status == 404) {
+            queuedAckIds_.remove(ackQueue_.first().receiptId);
+            ackQueue_.removeFirst();
+            processAckQueue();
+            return;
+        }
+        if (++ackQueue_.first().retries <= 3) {
+            QTimer::singleShot(500, this, [this] { processAckQueue(); });
+        } else {
+            queuedAckIds_.remove(ackQueue_.first().receiptId);
+            ackQueue_.removeFirst();
+            notice(QStringLiteral("Не удалось подтвердить фрагмент: ") + response.error, true);
+            processAckQueue(); // unacked broker entry will be redelivered
+        }
     });
 }
 
@@ -1027,14 +1301,14 @@ void MainWindow::receiveFragment(const QJsonObject& obj) {
         !indexVal.isDouble() || !totalVal.isDouble()) return;
     const int index = indexVal.toInt(-1);
     const int total = totalVal.toInt(0);
-    if (total <= 0 || total > 1024 || index < 0 || index >= total ||
+    if (total <= 0 || total > 1280 || index < 0 || index >= total ||
         indexVal.toDouble() != index || totalVal.toDouble() != total) return;
     if (completed_.contains(id)) { acknowledge(receipt); return; }
     const QByteArray chunk = ChatCrypto::decodeBase64Canonical(
         idFrom(obj, "ciphertext_base64"), 64 * 1024);
     if (chunk.isEmpty()) return;
     if (!packets_.contains(id)) {
-        if (packets_.size() >= 24) { notice(QStringLiteral("Слишком много незавершённых пакетов."), true); return; }
+        if (packets_.size() >= 4) { notice(QStringLiteral("Слишком много незавершённых пакетов."), true); return; }
         PendingPacket fresh;
         fresh.total = total;
         fresh.sender = sender;
@@ -1045,7 +1319,7 @@ void MainWindow::receiveFragment(const QJsonObject& obj) {
     if (pending.total != total || pending.sender != sender) return;
     if (!pending.chunks[index].isEmpty() && pending.chunks[index] != chunk) return;
     if (pending.chunks[index].isEmpty()) {
-        if (pending.bytes + chunk.size() > 256 * 1024) {
+        if (pending.bytes + chunk.size() > AttachmentCodec::maxSealedBytes) {
             packets_.remove(id);
             notice(QStringLiteral("Слишком большой пакет: фрагменты не подтверждены."), true);
             return;
@@ -1059,11 +1333,11 @@ void MainWindow::receiveFragment(const QJsonObject& obj) {
     QByteArray packet;
     packet.reserve(pending.bytes);
     for (const auto& part : pending.chunks) packet.append(part);
-    QString plaintext;
+    OpenedChatPacket opened;
     QString matchedEpoch = sessionEpoch_;
     bool authenticated = false;
     try {
-        plaintext = crypto_->openText(packet, options_);
+        opened = crypto_->openPacket(packet, options_);
         authenticated = true;
     } catch (const std::exception&) {
         // A delayed message may have been sealed before the peer rejoined or
@@ -1071,7 +1345,7 @@ void MainWindow::receiveFragment(const QJsonObject& obj) {
         for (const PreviousKey& old : previousRoomKeys_.value(roomId_)) {
             if (!old.crypto || !old.crypto->ready()) continue;
             try {
-                plaintext = old.crypto->openText(packet, options_);
+                opened = old.crypto->openPacket(packet, options_);
                 matchedEpoch = old.epoch;
                 authenticated = true;
                 break;
@@ -1094,7 +1368,10 @@ void MainWindow::receiveFragment(const QJsonObject& obj) {
             receipts.append(it.value());
         // Never ACK or mark a packet complete before its plaintext has been
         // durably stored as authenticated, encrypted local history.
-        if (!appendMessage(QStringLiteral("Собеседник"), plaintext, false, id)) return;
+        const bool stored = opened.isAttachment
+            ? appendAttachmentMessage(QStringLiteral("Собеседник"), opened.attachment, false, id)
+            : appendMessage(QStringLiteral("Собеседник"), opened.text, false, id);
+        if (!stored) return;
         packets_.remove(id);
         undecryptablePackets_[roomId_].remove(id);
         discardButton_->setEnabled(!undecryptablePackets_.value(roomId_).isEmpty());

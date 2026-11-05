@@ -76,6 +76,7 @@ private:
     std::unique_ptr<AMQP::Channel> channel_;
     QByteArray incoming_;
     QHash<QString, QList<Receipt>> deliveries_;
+    mutable QHash<QString, qsizetype> pendingOffsets_;
     QSet<QString> declaring_;
     QSet<QString> declared_;
     QSet<QString> subscribing_;
