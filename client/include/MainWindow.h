@@ -5,6 +5,7 @@
 #include "LocalHistoryStore.h"
 
 #include <QDateTime>
+#include <QFutureWatcher>
 #include <QHash>
 #include <QJsonObject>
 #include <QList>
@@ -22,6 +23,7 @@ class QLabel;
 class QLineEdit;
 class QListWidget;
 class QPushButton;
+class QProgressBar;
 class QStackedWidget;
 class QTextBrowser;
 class QTextEdit;
@@ -34,6 +36,21 @@ public:
     ~MainWindow() override;
 
 private:
+    struct PreparedAttachment {
+        bool ok = false;
+        QString error;
+        AttachmentPayload attachment;
+        QList<QJsonObject> fragments;
+        QString packetId;
+    };
+
+    struct ReceivedPacket {
+        bool authenticated = false;
+        QString epoch;
+        OpenedChatPacket opened;
+        QString error;
+    };
+
     struct ChatLine {
         QString who;
         QString body;
@@ -61,7 +78,6 @@ private:
         int total = 0;
         QString sender;
         QVector<QByteArray> chunks;
-        QHash<int, QStringList> receipts;
         qsizetype bytes = 0;
     };
 
@@ -94,6 +110,15 @@ private:
     void processAckQueue();
     void sendMessage();
     void sendSelectedFile();
+    void cancelOutboundTransfer();
+    void cancelInboundTransfer();
+    void discardInboundTransfer();
+    void handleCancelledPacket(const QString& packetId);
+    void requestOutboundCancellation(const QString& room, const QString& packetId, int attempt = 0);
+    void cancelBackgroundJobs();
+    void updateSendingUi(bool active);
+    void tryStartReadyPacket();
+    void showStagedProgress();
     void attachFile();
     void clearStagedAttachment();
     void saveAttachmentFromChat(const QUrl& url);
@@ -145,6 +170,13 @@ private:
     QWidget* selectedFileBar_ = nullptr;
     QLabel* selectedFileLabel_ = nullptr;
     QPushButton* removeFileButton_ = nullptr;
+    QProgressBar* sendProgress_ = nullptr;
+    QLabel* sendProgressLabel_ = nullptr;
+    QPushButton* cancelSendButton_ = nullptr;
+    QProgressBar* receiveProgress_ = nullptr;
+    QLabel* receiveProgressLabel_ = nullptr;
+    QPushButton* cancelReceiveButton_ = nullptr;
+    QPushButton* discardReceiveButton_ = nullptr;
     QPushButton* closeButton_ = nullptr;
     QPushButton* discardButton_ = nullptr;
 
@@ -165,6 +197,11 @@ private:
     bool keyPublishing_ = false;
     bool leaving_ = false;
     bool sending_ = false;
+    quint64 outboundGeneration_ = 0;
+    QFutureWatcher<PreparedAttachment>* preparationWatcher_ = nullptr;
+    QFutureWatcher<ReceivedPacket>* receiveWatcher_ = nullptr;
+    QString receivingPacketId_;
+    QSet<QString> pausedPackets_;
     QList<QJsonObject> outbound_;
     QString outboundText_;
     QString outboundPacketId_;
@@ -179,6 +216,7 @@ private:
     QSet<QString> completed_;
     QList<PendingAck> ackQueue_;
     QSet<QString> queuedAckIds_;
+    QSet<QString> seenAckIds_;
     bool ackBusy_ = false;
 };
 

@@ -13,6 +13,7 @@
 #include <QJsonArray>
 #include <QJsonObject>
 #include <QList>
+#include <QQueue>
 #include <QObject>
 #include <QSet>
 #include <QString>
@@ -44,9 +45,16 @@ public:
     // Fetching subscribes and makes deliveries visible in pending().
     // Both operations are asynchronous; callers retry until this returns true.
     bool ensureInbox(qint64 roomId, qint64 recipientId, bool subscribe = true);
-    bool publish(qint64 roomId, qint64 recipientId, const QByteArray& envelope);
+    enum class PublishState { Unknown, Pending, Confirmed, Cancelled };
+    PublishState publicationState(qint64 roomId, qint64 recipientId,
+                                  const QString& packetId, int index) const;
+    bool publish(qint64 roomId, qint64 recipientId, const QString& packetId,
+                 int index, const QByteArray& envelope);
     QJsonArray pending(qint64 roomId, qint64 recipientId, int limit = 16) const;
     bool acknowledge(qint64 roomId, qint64 recipientId, const QString& receiptId);
+    void cancelPacket(qint64 roomId, qint64 recipientId, const QString& packetId);
+    bool isCancelled(qint64 roomId, qint64 recipientId, const QString& packetId) const;
+    QJsonArray cancellations(qint64 roomId, qint64 recipientId) const;
     void dropRoom(qint64 roomId, qint64 creatorId, qint64 peerId);
 
     static QString queueName(qint64 roomId, qint64 recipientId);
@@ -61,6 +69,9 @@ private:
     void scheduleReconnect();
     void receive(const QString& queue, const AMQP::Message& message, uint64_t deliveryTag);
     void purgeLocal(const QString& queue);
+    static QString publishKey(qint64 roomId, qint64 recipientId,
+                              const QString& packetId, int index);
+    void confirmPublication(uint64_t tag, bool multiple, bool accepted);
 
     struct Receipt {
         QString receiptId;
@@ -81,6 +92,12 @@ private:
     QSet<QString> declared_;
     QSet<QString> subscribing_;
     QSet<QString> subscribed_;
+    QHash<QString, PublishState> publicationStates_;
+    // Tombstones persist in PostgreSQL and are reloaded when server starts.
+    QHash<QString, QSet<QString>> cancelledPackets_;
+    QHash<uint64_t, QString> unconfirmedPublications_;
+    QQueue<QString> recentConfirmations_;
+    uint64_t nextPublicationTag_ = 1;
     QString lastError_;
     bool ready_ = false;
     bool reconnectScheduled_ = false;

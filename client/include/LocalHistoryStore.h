@@ -4,6 +4,7 @@
 
 #include <QByteArray>
 #include <QSqlDatabase>
+#include <QList>
 #include <QString>
 #include <QVector>
 
@@ -25,6 +26,14 @@ struct StoredMessage {
 // Local SQLite message cache. Only opaque, authenticated ciphertext is stored
 // in SQLite; the encryption key is derived from the login password and lives
 // only in this process. The database is per server account ID.
+struct StagedFragment {
+    QString packetId;
+    QString senderId;
+    int index = 0;
+    int total = 0;
+    QByteArray ciphertext;
+};
+
 class LocalHistoryStore final {
 public:
     LocalHistoryStore() = default;
@@ -51,6 +60,15 @@ public:
                                       bool* inserted, QString* error);
     [[nodiscard]] bool loadAttachment(const QString& roomId, const QString& messageId,
                                       AttachmentPayload* attachment, QString* error);
+
+    // Each encrypted fragment is committed before its RabbitMQ delivery is ACKed.
+    // This prevents prefetch/QoS deadlock without losing fragments on a client crash.
+    [[nodiscard]] bool stageFragment(const QString& roomId, const StagedFragment& part,
+                                     QString* error);
+    [[nodiscard]] bool loadStagedRoom(const QString& roomId, QList<StagedFragment>* parts,
+                                      QString* error);
+    [[nodiscard]] bool discardStagedPacket(const QString& roomId, const QString& packetId,
+                                            QString* error);
 
 private:
     [[nodiscard]] QByteArray encrypt(const QByteArray& plaintext) const;

@@ -4,6 +4,7 @@
 
 #include <cstddef>
 #include <filesystem>
+#include <functional>
 #include <future>
 #include <memory>
 #include <optional>
@@ -78,6 +79,10 @@ public:
     [[nodiscard]] INFO remove_padding(INFO_SPAN data) const override;
 };
 
+// Return false to cancel at a block boundary. Called periodically from the
+// processing thread; callers must not access Qt widgets in this callback.
+using BlockProgress = std::function<bool(std::size_t, std::size_t)>;
+
 class SymmetricEncryptingContext {
 public:
     SymmetricEncryptingContext(
@@ -103,8 +108,8 @@ public:
 
     // Encrypt/decrypt blocks already padded to a non-empty multiple of block_size().
     // Used by the authenticated message envelope, which verifies MAC before unpadding.
-    [[nodiscard]] INFO encrypt_aligned_blocks(INFO_SPAN data) const;
-    [[nodiscard]] INFO decrypt_aligned_blocks(INFO_SPAN data) const;
+    [[nodiscard]] INFO encrypt_aligned_blocks(INFO_SPAN data, BlockProgress progress = {}) const;
+    [[nodiscard]] INFO decrypt_aligned_blocks(INFO_SPAN data, BlockProgress progress = {}) const;
 
     [[nodiscard]] std::size_t block_size() const noexcept { return block_size_; }
     [[nodiscard]] encryptionMethods encryption_mode() const noexcept { return encryption_mode_; }

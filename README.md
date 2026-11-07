@@ -63,3 +63,16 @@ Python не используется для самого приложения. �
 Qt clients can send and receive encrypted file attachments (8 MiB maximum), show
 image previews, and export received files. SQLite saves attachments encrypted
 per account. See [docs/19_file_attachments.md](docs/19_file_attachments.md).
+
+
+## Stage 12 — Background file transfers
+
+Encrypted attachments now use QtConcurrent workers for file read, Camellia/RC6
+encryption and decryption, plus progress bars and cooperative cancellation.
+See [Stage 12 guide](docs/22_stage12_async_progress_cancel.md) for build,
+testing, cancellation guarantees and outstanding limitations.
+
+
+## Stage 12.2: cancellation and fragment staging
+
+See `docs/23_stage12_2_durable_chunks_cancel.md` and `STAGE12_2_INSTALL.txt`.

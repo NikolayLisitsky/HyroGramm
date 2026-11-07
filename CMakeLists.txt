@@ -1,5 +1,5 @@
 cmake_minimum_required(VERSION 3.24)
-project(HyroGramm VERSION 0.6.0 LANGUAGES CXX)
+project(HyroGramm VERSION 0.6.1 LANGUAGES CXX)
 
 set(CMAKE_CXX_STANDARD 20)
 set(CMAKE_CXX_STANDARD_REQUIRED ON)
@@ -77,7 +77,7 @@ if(HYROGRAMM_BUILD_TESTS)
 endif()
 
 if(HYROGRAMM_BUILD_APPS)
-    find_package(Qt6 6.8 QUIET COMPONENTS Core Network Widgets HttpServer WebSockets Sql)
+    find_package(Qt6 6.8 QUIET COMPONENTS Core Network Widgets HttpServer WebSockets Sql Concurrent)
     if(Qt6_FOUND AND TARGET Qt6::HttpServer AND TARGET Qt6::Widgets)
         # Only the server/auth layer uses libsodium (Argon2id for password storage).
         find_path(SODIUM_INCLUDE_DIR NAMES sodium.h REQUIRED)
@@ -139,7 +139,7 @@ if(HYROGRAMM_BUILD_APPS)
         target_compile_definitions(HyroGrammClient PRIVATE NOMINMAX)
         target_include_directories(HyroGrammClient PRIVATE ${SODIUM_INCLUDE_DIR})
         target_link_libraries(HyroGrammClient PRIVATE
-            Qt6::Core Qt6::Widgets Qt6::Network Qt6::Sql HyroCrypto ${SODIUM_LIBRARY})
+            Qt6::Core Qt6::Widgets Qt6::Network Qt6::Sql Qt6::Concurrent HyroCrypto ${SODIUM_LIBRARY})
 
         if(HYROGRAMM_BUILD_TESTS AND BUILD_TESTING)
             add_executable(hyro_chat_crypto_tests
@@ -171,6 +171,6 @@ if(HYROGRAMM_BUILD_APPS)
             add_test(NAME HyroAttachmentTest COMMAND hyro_attachment_tests)
         endif()
     else()
-        message(WARNING "Qt 6.8+ with Core, Network, Widgets, HttpServer, WebSockets, Sql not found. Only HyroCrypto/tests will be built. See README.md")
+        message(WARNING "Qt 6.8+ with Core, Network, Widgets, HttpServer, WebSockets, Sql, Concurrent not found. Only HyroCrypto/tests will be built. See README.md")
     endif()
 endif()

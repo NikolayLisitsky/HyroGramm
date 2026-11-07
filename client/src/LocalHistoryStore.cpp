@@ -228,7 +228,16 @@ bool LocalHistoryStore::openAccount(const QString& accountId, const QString& pas
             q.exec(QStringLiteral(
             "CREATE TABLE IF NOT EXISTS attachments("
             "room_id TEXT NOT NULL, message_id TEXT NOT NULL, payload BLOB NOT NULL, "
-            "PRIMARY KEY(room_id, message_id))"));
+            "PRIMARY KEY(room_id, message_id))")) &&
+            q.exec(QStringLiteral(
+            "CREATE TABLE IF NOT EXISTS pending_fragments("
+            "room_id TEXT NOT NULL, packet_id TEXT NOT NULL, sender_id TEXT NOT NULL, "
+            "fragment_index INTEGER NOT NULL, fragment_total INTEGER NOT NULL, "
+            "payload BLOB NOT NULL, "
+            "PRIMARY KEY(room_id, packet_id, fragment_index))")) &&
+            q.exec(QStringLiteral(
+            "CREATE INDEX IF NOT EXISTS pending_fragments_room "
+            "ON pending_fragments(room_id, packet_id)"));
         if (!created && error) *error = q.lastError().text();
     }
     if (!created || !initializeKey(password, error)) { close(); return false; }
@@ -396,6 +405,105 @@ bool LocalHistoryStore::loadRoom(const QString& roomId, QVector<StoredMessage>* 
         result.push_back(std::move(item));
     }
     *messages = std::move(result);
+    return true;
+}
+
+
+
+namespace {
+QByteArray fragmentBinding(const QString& roomId, const StagedFragment& part) {
+    return QByteArray("HYRO-PENDING-FRAGMENT-1\n") + roomId.toUtf8() + '\n' +
+           part.packetId.toUtf8() + '\n' + part.senderId.toUtf8() + '\n' +
+           QByteArray::number(part.index) + '\n' + QByteArray::number(part.total) + '\n';
+}
+}
+
+bool LocalHistoryStore::stageFragment(const QString& roomId, const StagedFragment& part,
+                                      QString* error) {
+    if (!isOpen() || !validId(roomId) || !validId(part.senderId) ||
+        QUuid(part.packetId).isNull() || part.total < 1 || part.total > 1280 ||
+        part.index < 0 || part.index >= part.total || part.ciphertext.isEmpty() ||
+        part.ciphertext.size() > 64 * 1024)
+        return fail(error, QStringLiteral("Некорректный фрагмент для SQLite."));
+    const QByteArray content = fragmentBinding(roomId, part) + part.ciphertext;
+    const QByteArray sealed = encrypt(content);
+    if (sealed.isEmpty()) return fail(error, QStringLiteral("Ошибка шифрования фрагмента."));
+    QSqlQuery query(database_);
+    if (!query.prepare(QStringLiteral(
+        "INSERT OR IGNORE INTO pending_fragments "
+        "(room_id, packet_id, sender_id, fragment_index, fragment_total, payload) "
+        "VALUES(:room, :packet, :sender, :idx, :total, :payload)")))
+        return fail(error, query.lastError().text());
+    query.bindValue(QStringLiteral(":room"), roomId);
+    query.bindValue(QStringLiteral(":packet"), part.packetId);
+    query.bindValue(QStringLiteral(":sender"), part.senderId);
+    query.bindValue(QStringLiteral(":idx"), part.index);
+    query.bindValue(QStringLiteral(":total"), part.total);
+    query.bindValue(QStringLiteral(":payload"), sealed);
+    if (!query.exec()) return fail(error, query.lastError().text());
+    if (query.numRowsAffected() == 1) return true;
+
+    // An existing part must be an exact match (packet/index replay protection).
+    QSqlQuery old(database_);
+    if (!old.prepare(QStringLiteral(
+            "SELECT sender_id, fragment_total, payload FROM pending_fragments "
+            "WHERE room_id=:room AND packet_id=:packet AND fragment_index=:idx")))
+        return fail(error, old.lastError().text());
+    old.bindValue(QStringLiteral(":room"), roomId);
+    old.bindValue(QStringLiteral(":packet"), part.packetId);
+    old.bindValue(QStringLiteral(":idx"), part.index);
+    if (!old.exec() || !old.next()) return fail(error, QStringLiteral("Фрагмент не найден."));
+    QByteArray decrypted;
+    if (old.value(0).toString() != part.senderId || old.value(1).toInt() != part.total ||
+        !decrypt(old.value(2).toByteArray(), &decrypted) || decrypted != content)
+        return fail(error, QStringLiteral("Конфликт данных повторного фрагмента."));
+    return true;
+}
+
+bool LocalHistoryStore::loadStagedRoom(const QString& roomId,
+                                        QList<StagedFragment>* parts, QString* error) {
+    if (!parts || !isOpen() || !validId(roomId))
+        return fail(error, QStringLiteral("Некорректный запрос фрагментов."));
+    parts->clear();
+    QSqlQuery query(database_);
+    if (!query.prepare(QStringLiteral(
+            "SELECT packet_id, sender_id, fragment_index, fragment_total, payload "
+            "FROM pending_fragments WHERE room_id=:room ORDER BY packet_id, fragment_index")))
+        return fail(error, query.lastError().text());
+    query.bindValue(QStringLiteral(":room"), roomId);
+    if (!query.exec()) return fail(error, query.lastError().text());
+    while (query.next()) {
+        StagedFragment part;
+        part.packetId = query.value(0).toString();
+        part.senderId = query.value(1).toString();
+        part.index = query.value(2).toInt();
+        part.total = query.value(3).toInt();
+        QByteArray plain;
+        if (part.total < 1 || part.total > 1280 || part.index < 0 ||
+            part.index >= part.total || QUuid(part.packetId).isNull() ||
+            !validId(part.senderId) || !decrypt(query.value(4).toByteArray(), &plain))
+            return fail(error, QStringLiteral("Повреждена локальная очередь фрагментов."));
+        const QByteArray prefix = fragmentBinding(roomId, part);
+        if (!plain.startsWith(prefix) || plain.size() <= prefix.size() ||
+            plain.size() - prefix.size() > 64 * 1024)
+            return fail(error, QStringLiteral("Нарушена целостность сохранённого фрагмента."));
+        part.ciphertext = plain.mid(prefix.size());
+        parts->append(std::move(part));
+    }
+    return true;
+}
+
+bool LocalHistoryStore::discardStagedPacket(const QString& roomId,
+                                             const QString& packetId, QString* error) {
+    if (!isOpen() || !validId(roomId) || QUuid(packetId).isNull())
+        return fail(error, QStringLiteral("Некорректный ID пакета."));
+    QSqlQuery q(database_);
+    if (!q.prepare(QStringLiteral(
+            "DELETE FROM pending_fragments WHERE room_id=:room AND packet_id=:packet")))
+        return fail(error, q.lastError().text());
+    q.bindValue(QStringLiteral(":room"), roomId);
+    q.bindValue(QStringLiteral(":packet"), packetId);
+    if (!q.exec()) return fail(error, q.lastError().text());
     return true;
 }
 

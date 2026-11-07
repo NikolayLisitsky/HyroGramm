@@ -38,6 +38,28 @@ void cryptoTransfer(const RoomOptions& mode, const AttachmentPayload& file) {
         reassembled.append(fragment);
     }
     require(reassembled == encrypted, "reassembled ciphertext differs");
+    // Detached snapshots allow crypto to run safely on worker threads even
+    // after the UI changes rooms. Progress must be monotone and cancellable.
+    const auto detached = a.snapshot();
+    std::size_t lastProgress = 0;
+    const auto detachedPacket = ChatCrypto::sealAttachmentDetached(file, mode, detached,
+        [&](std::size_t done, std::size_t total) {
+            require(done >= lastProgress && total > 0, "detached progress is not monotone");
+            lastProgress = done;
+            return true;
+        });
+    require(lastProgress > 0, "detached seal did not report progress");
+    const auto detachedOpened = ChatCrypto::openPacketDetached(
+        detachedPacket, mode, b.snapshot());
+    require(detachedOpened.isAttachment && detachedOpened.attachment.content == file.content &&
+            detachedOpened.attachment.caption == file.caption,
+            "detached file + caption roundtrip mismatch");
+    bool cancelled = false;
+    try {
+        (void)ChatCrypto::sealAttachmentDetached(file, mode, detached,
+            [](std::size_t, std::size_t) { return false; });
+    } catch (const std::exception&) { cancelled = true; }
+    require(cancelled, "detached crypto did not honour cancel");
     const auto opened = b.openPacket(reassembled, mode);
     require(opened.isAttachment && opened.attachment.filename == file.filename &&
             opened.attachment.mimeType == file.mimeType &&

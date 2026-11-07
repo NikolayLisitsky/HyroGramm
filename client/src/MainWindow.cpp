@@ -23,6 +23,9 @@
 #include <QMenu>
 #include <QMessageBox>
 #include <QPushButton>
+#include <QProgressBar>
+#include <QPromise>
+#include <QtConcurrent/QtConcurrentRun>
 #include <QScrollBar>
 #include <QSaveFile>
 #include <QSignalBlocker>
@@ -38,6 +41,7 @@
 #include <QWidget>
 
 #include <algorithm>
+#include <cmath>
 #include <exception>
 #include <utility>
 
@@ -69,6 +73,7 @@ MainWindow::MainWindow(QWidget* parent) : QMainWindow(parent), api_(this) {
 
 MainWindow::~MainWindow() {
     timer_.stop();
+    cancelBackgroundJobs();
     api_.clearToken();
     crypto_->reset();
 }
@@ -291,6 +296,42 @@ void MainWindow::buildUi() {
     selectedFileBar_->hide();
     rightLayout->addWidget(selectedFileBar_);
     rightLayout->addLayout(composeRow);
+
+    auto* sendTransferRow = new QHBoxLayout;
+    sendProgressLabel_ = new QLabel(QStringLiteral("Отправка файла"));
+    sendProgress_ = new QProgressBar;
+    sendProgress_->setRange(0, 100);
+    sendProgress_->setValue(0);
+    sendProgress_->hide();
+    sendProgressLabel_->hide();
+    cancelSendButton_ = new QPushButton(QStringLiteral("Отменить отправку"));
+    cancelSendButton_->hide();
+    sendTransferRow->addWidget(sendProgressLabel_);
+    sendTransferRow->addWidget(sendProgress_, 1);
+    sendTransferRow->addWidget(cancelSendButton_);
+    rightLayout->addLayout(sendTransferRow);
+
+    auto* receiveTransferRow = new QHBoxLayout;
+    receiveProgressLabel_ = new QLabel(QStringLiteral("Получение файла"));
+    receiveProgress_ = new QProgressBar;
+    receiveProgress_->setRange(0, 100);
+    receiveProgress_->setValue(0);
+    receiveProgress_->hide();
+    receiveProgressLabel_->hide();
+    cancelReceiveButton_ = new QPushButton(QStringLiteral("Приостановить получение"));
+    cancelReceiveButton_->hide();
+    receiveTransferRow->addWidget(receiveProgressLabel_);
+    receiveTransferRow->addWidget(receiveProgress_, 1);
+    receiveTransferRow->addWidget(cancelReceiveButton_);
+    discardReceiveButton_ = new QPushButton(QStringLiteral("Удалить неполный"));
+    discardReceiveButton_->setToolTip(QStringLiteral(
+        "Безвозвратно отменить этот пакет у отправителя и очистить локальные фрагменты"));
+    discardReceiveButton_->hide();
+    receiveTransferRow->addWidget(discardReceiveButton_);
+    rightLayout->addLayout(receiveTransferRow);
+    connect(cancelSendButton_, &QPushButton::clicked, this, &MainWindow::cancelOutboundTransfer);
+    connect(cancelReceiveButton_, &QPushButton::clicked, this, &MainWindow::cancelInboundTransfer);
+    connect(discardReceiveButton_, &QPushButton::clicked, this, &MainWindow::discardInboundTransfer);
     connect(sendButton_, &QPushButton::clicked, this, &MainWindow::sendMessage);
     connect(attachButton_, &QPushButton::clicked, this, &MainWindow::attachFile);
     connect(removeFileButton_, &QPushButton::clicked, this, &MainWindow::clearStagedAttachment);
@@ -402,6 +443,7 @@ void MainWindow::logout() {
     ++accountVersion_;
     ackQueue_.clear();
     queuedAckIds_.clear();
+    seenAckIds_.clear();
     ackBusy_ = false;
     resetRoomState();
     // Logging out invalidates the bearer token and its server DH sessions.
@@ -584,6 +626,12 @@ QString MainWindow::roomPath(const QString& suffix) const {
 }
 
 void MainWindow::resetRoomState() {
+    // Switching the active room while an in-flight fragment stream is still
+    // running must not strand the recipient waiting for an incomplete packet.
+    if (sending_ && !outboundPacketId_.isEmpty())
+        requestOutboundCancellation(roomId_, outboundPacketId_);
+    cancelBackgroundJobs();
+    ++outboundGeneration_;
     // Save transient per-room transport state before changing the view. Never
     // wipe the DH/session key or message history on an ordinary UI switch.
     if (!roomId_.isEmpty()) {
@@ -695,6 +743,37 @@ void MainWindow::openRoom(const QJsonObject& room) {
     sessionEpoch_ = roomEpoch_.value(nextId);
     packets_ = roomPackets_.take(nextId);
     completed_ = roomCompleted_.take(nextId);
+    // Recover chunks already acknowledged to RabbitMQ, with authenticated
+    // local SQLite encryption. Never ACK before this transaction commits.
+    QList<StagedFragment> persisted;
+    QString stagingError;
+    if (!historyStore_.loadStagedRoom(nextId, &persisted, &stagingError)) {
+        notice(QStringLiteral("Не удалось прочитать временные фрагменты: ") + stagingError, true);
+        resetRoomState();
+        return;
+    }
+    for (const auto& part : persisted) {
+        if (completed_.contains(part.packetId)) continue;
+        auto& cached = packets_[part.packetId];
+        if (cached.total == 0) {
+            cached.total = part.total;
+            cached.sender = part.senderId;
+            cached.chunks.resize(part.total);
+        }
+        if (cached.total != part.total || cached.sender != part.senderId ||
+            (cached.chunks[part.index].isEmpty() &&
+             cached.bytes + part.ciphertext.size() > AttachmentCodec::maxSealedBytes)) {
+            notice(QStringLiteral("Конфликт сохранённых фрагментов в комнате."), true);
+            return;
+        }
+        if (cached.chunks[part.index].isEmpty()) {
+            cached.bytes += part.ciphertext.size();
+            cached.chunks[part.index] = part.ciphertext;
+        } else if (cached.chunks[part.index] != part.ciphertext) {
+            notice(QStringLiteral("Нарушена целостность восстановленного пакета."), true);
+            return;
+        }
+    }
     roomTitle_->setText(QStringLiteral("Комната #%1 • %2 / %3 / %4")
                          .arg(roomId_, options_.cipher, options_.mode, options_.padding));
     if (!renderRoomHistory()) {
@@ -738,6 +817,8 @@ void MainWindow::joinActiveRoom(quint64 version) {
                                                "Собеседник может не открывать чат."));
             sendButton_->setEnabled(true);
             attachButton_->setEnabled(true);
+            showStagedProgress();
+            tryStartReadyPacket();  // fully staged packet after a room re-open
             pollFragments();
         } else if (publishedRoomKeys_.contains(roomId_)) {
             keyStatus_->setText(QStringLiteral("Ожидание DH-ключа второго участника…"));
@@ -792,6 +873,8 @@ void MainWindow::archiveActiveKey() {
 
 void MainWindow::rotateLocalKeys(const QString& epoch) {
     if (roomId_.isEmpty() || epoch.isEmpty()) return;
+    cancelBackgroundJobs();
+    ++outboundGeneration_;
     ++roomVersion_; // invalidate outstanding replies of previous key generation
     archiveActiveKey();
     sessionEpoch_ = epoch;
@@ -801,6 +884,8 @@ void MainWindow::rotateLocalKeys(const QString& epoch) {
     // Do not reset completed IDs: replays may arrive after a rotation.
     outbound_.clear();
     outboundText_.clear();
+    outboundAttachment_ = {};
+    outboundIsAttachment_ = false;
     outboundIndex_ = 0;
     outboundRetries_ = 0;
     sending_ = false;
@@ -877,6 +962,8 @@ void MainWindow::fetchPeerKey() {
             appendMessage(QStringLiteral("Система"),
                           QStringLiteral("DH завершён. Данные шифруются на этом компьютере, "
                                          "но личность второго участника не проверена."), false);
+            showStagedProgress();
+            tryStartReadyPacket();  // resume any fully staged local encrypted packet
             pollFragments();
         } catch (const std::exception& e) {
             keyStatus_->setText(QStringLiteral("Ошибка согласования ключа."));
@@ -1069,6 +1156,10 @@ void MainWindow::sendMessage() {
         outboundIndex_ = 0;
         outboundRetries_ = 0;
         sending_ = true;
+        ++outboundGeneration_;
+        sendProgress_->hide();
+        sendProgressLabel_->hide();
+        cancelSendButton_->hide();
         sendButton_->setEnabled(false);
         attachButton_->setEnabled(false);
         compose_->setEnabled(false);
@@ -1113,6 +1204,164 @@ void MainWindow::attachFile() {
     notice(QStringLiteral("Файл прикреплён. Можно добавить подпись; отправка только по «Отправить»."));
 }
 
+void MainWindow::updateSendingUi(bool active) {
+    sendButton_->setEnabled(!active && !roomId_.isEmpty() && crypto_->ready());
+    attachButton_->setEnabled(!active && !roomId_.isEmpty() && crypto_->ready());
+    removeFileButton_->setEnabled(!active);
+    compose_->setEnabled(!active);
+    if (cancelSendButton_) cancelSendButton_->setVisible(active);
+}
+
+void MainWindow::cancelBackgroundJobs() {
+    if (preparationWatcher_) {
+        preparationWatcher_->cancel();
+        preparationWatcher_ = nullptr;
+    }
+    if (receiveWatcher_) {
+        receiveWatcher_->cancel();
+        receiveWatcher_ = nullptr;
+    }
+    receivingPacketId_.clear();
+    pausedPackets_.clear();
+    if (sendProgress_) sendProgress_->hide();
+    if (sendProgressLabel_) sendProgressLabel_->hide();
+    if (cancelSendButton_) cancelSendButton_->hide();
+    if (receiveProgress_) receiveProgress_->hide();
+    if (receiveProgressLabel_) receiveProgressLabel_->hide();
+    if (cancelReceiveButton_) cancelReceiveButton_->hide();
+    if (discardReceiveButton_) discardReceiveButton_->hide();
+}
+
+void MainWindow::cancelOutboundTransfer() {
+    if (!sending_) return;
+    if (preparationWatcher_) {
+        preparationWatcher_->cancel();
+        cancelSendButton_->setEnabled(false);
+        sendProgressLabel_->setText(QStringLiteral("Отменяем подготовку…"));
+        return;
+    }
+    // The in-flight HTTP request may already have reached RabbitMQ. The
+    // server persists a tombstone and ACKs ONLY this packet's fragments.
+    const QString cancelledRoom = roomId_;
+    const QString cancelledId = outboundPacketId_;
+    ++outboundGeneration_;
+    sending_ = false;
+    outbound_.clear();
+    outboundText_.clear();
+    outboundAttachment_ = {};
+    outboundPacketId_.clear();
+    outboundIsAttachment_ = false;
+    outboundIndex_ = 0;
+    updateSendingUi(false);
+    sendProgress_->hide();
+    sendProgressLabel_->hide();
+    cancelSendButton_->hide();
+    if (!cancelledId.isEmpty())
+        requestOutboundCancellation(cancelledRoom, cancelledId);
+    if (!stagedAttachmentPath_.isEmpty() && selectedFileBar_) selectedFileBar_->show();
+    notice(QStringLiteral("Отправка остановлена. Уведомляем получателя об отмене пакета…"));
+}
+
+void MainWindow::cancelInboundTransfer() {
+    if (receivingPacketId_.isEmpty()) return;
+    if (pausedPackets_.contains(receivingPacketId_)) {
+        pausedPackets_.remove(receivingPacketId_);
+        cancelReceiveButton_->setText(QStringLiteral("Приостановить получение"));
+        receiveProgressLabel_->setText(QStringLiteral("Возобновление получения…"));
+        tryStartReadyPacket();
+        pollFragments();
+        return;
+    }
+    pausedPackets_.insert(receivingPacketId_);
+    if (receiveWatcher_) {
+        receiveWatcher_->cancel();
+        cancelReceiveButton_->setEnabled(false);
+    }
+    cancelReceiveButton_->setText(QStringLiteral("Возобновить получение"));
+    receiveProgressLabel_->setText(QStringLiteral("Получение приостановлено — фрагменты сохраняются в SQLite"));
+    // Pausing only stops decryption. Encrypted fragments may still be staged
+    // durably and ACKed, so other messages cannot be blocked by RabbitMQ QoS.
+}
+
+void MainWindow::requestOutboundCancellation(const QString& room,
+                                               const QString& packetId, int attempt) {
+    if (room.isEmpty() || QUuid(packetId).isNull() || !api_.authenticated()) return;
+    const quint64 account = accountVersion_;
+    api_.post(QStringLiteral("/api/rooms/") + room + QStringLiteral("/fragments/") +
+              packetId + QStringLiteral("/cancel"), {},
+              [this, account, room, packetId, attempt](const ApiResponse& response) {
+        if (account != accountVersion_) return;
+        if (response.ok()) {
+            notice(QStringLiteral("Пакет отменён: сервер удаляет его оставшиеся фрагменты."));
+            return;
+        }
+        if (attempt < 8 && api_.authenticated() &&
+            (response.status == 0 || response.status == 503 || response.status >= 500)) {
+            QTimer::singleShot(1000, this, [this, account, room, packetId, attempt] {
+                if (account == accountVersion_)
+                    requestOutboundCancellation(room, packetId, attempt + 1);
+            });
+        } else {
+            notice(QStringLiteral("Не удалось отменить пакет на сервере: ") + response.error +
+                   QStringLiteral(". Неполная передача может остаться в очереди."), true);
+        }
+    });
+}
+
+void MainWindow::handleCancelledPacket(const QString& packetId) {
+    if (roomId_.isEmpty() || QUuid(packetId).isNull() || completed_.contains(packetId)) return;
+    const bool visible = receivingPacketId_ == packetId;
+    // Keep the partial packet until the DB DELETE succeeds; never lose track
+    // of chunks that were previously acknowledged to RabbitMQ.
+    QString error;
+    if (!historyStore_.discardStagedPacket(roomId_, packetId, &error)) {
+        notice(QStringLiteral("Не удалось удалить отменённый пакет: ") + error, true);
+        return;
+    }
+    packets_.remove(packetId);
+    pausedPackets_.remove(packetId);
+    undecryptablePackets_[roomId_].remove(packetId);
+    discardButton_->setEnabled(!undecryptablePackets_.value(roomId_).isEmpty());
+    if (completed_.size() > 1024) completed_.clear();
+    completed_.insert(packetId);
+    if (visible) {
+        if (receiveWatcher_) {
+            receiveWatcher_->cancel();
+            receiveWatcher_ = nullptr;
+        }
+        receivingPacketId_.clear();
+        receiveProgress_->hide();
+        receiveProgressLabel_->hide();
+        cancelReceiveButton_->hide();
+        discardReceiveButton_->hide();
+        notice(QStringLiteral("Незавершённый файл отменён. Остальные сообщения продолжают поступать."));
+        tryStartReadyPacket();
+    }
+}
+
+void MainWindow::discardInboundTransfer() {
+    if (roomId_.isEmpty() || receivingPacketId_.isEmpty()) return;
+    if (QMessageBox::question(this, QStringLiteral("Удалить неполный файл?"),
+            QStringLiteral("Отказаться от этого пакета, сообщить серверу об отмене "
+                           "и удалить локальные фрагменты? Если отправитель уже завершил "
+                           "передачу, его локальную копию это не удалит."),
+            QMessageBox::Yes | QMessageBox::No, QMessageBox::No) != QMessageBox::Yes) return;
+    const QString packetId = receivingPacketId_;
+    const QString room = roomId_;
+    const quint64 version = roomVersion_;
+    discardReceiveButton_->setEnabled(false);
+    api_.post(roomPath(QStringLiteral("/fragments/") + packetId + QStringLiteral("/reject")), {},
+              [this, version, room, packetId](const ApiResponse& response) {
+        if (version != roomVersion_ || room != roomId_) return;
+        discardReceiveButton_->setEnabled(true);
+        if (!response.ok()) {
+            notice(QStringLiteral("Сервер не подтвердил удаление: ") + response.error, true);
+            return;
+        }
+        handleCancelledPacket(packetId);
+    });
+}
+
 void MainWindow::sendSelectedFile() {
     if (!crypto_->ready() || sending_ || roomId_.isEmpty() || stagedAttachmentPath_.isEmpty()) return;
     const QFileInfo info(stagedAttachmentPath_);
@@ -1123,60 +1372,135 @@ void MainWindow::sendSelectedFile() {
         notice(QStringLiteral("Файл изменился или больше не доступен. Прикрепите его заново."), true);
         return;
     }
-    QFile file(stagedAttachmentPath_);
-    if (!file.open(QIODevice::ReadOnly)) {
-        notice(QStringLiteral("Не удалось прочитать файл: ") + file.errorString(), true);
-        return;
-    }
-    AttachmentPayload attachment;
-    attachment.filename = info.fileName();
-    attachment.mimeType = QMimeDatabase().mimeTypeForFile(info, QMimeDatabase::MatchExtension).name();
-    if (!AttachmentCodec::validMime(attachment.mimeType))
-        attachment.mimeType = QStringLiteral("application/octet-stream");
-    const QString draftCaption = compose_->toPlainText();
-    if (draftCaption.toUtf8().size() > AttachmentCodec::maxCaptionBytes) {
+    const QString caption = compose_->toPlainText();
+    if (caption.toUtf8().size() > AttachmentCodec::maxCaptionBytes) {
         notice(QStringLiteral("Подпись слишком длинная (максимум 128 КиБ в UTF-8)."), true);
         return;
     }
-    attachment.caption = draftCaption.trimmed().isEmpty() ? QString() : draftCaption;
-    attachment.content = file.read(AttachmentCodec::maxFileBytes + 1);
-    if (attachment.content.size() != stagedAttachmentSize_ ||
-        attachment.content.size() > AttachmentCodec::maxFileBytes ||
-        file.error() != QFileDevice::NoError || !file.atEnd()) {
-        notice(QStringLiteral("Ошибка чтения файла или он изменился во время чтения."), true);
-        return;
-    }
-    try {
-        const QByteArray packet = crypto_->sealAttachment(attachment, options_);
-        const QString id = QUuid::createUuid().toString(QUuid::WithoutBraces);
-        outbound_ = ChatCrypto::fragmentPacket(packet, id);
-        outboundPacketId_ = id;
+    ChatCrypto::SessionSnapshot session;
+    try { session = crypto_->snapshot(); }
+    catch (const std::exception& e) { notice(QString::fromUtf8(e.what()), true); return; }
+    const QString path = info.absoluteFilePath();
+    const QString filename = info.fileName();
+    const QDateTime modified = info.lastModified();
+    const qint64 originalSize = info.size();
+    QString mime = QMimeDatabase().mimeTypeForFile(info, QMimeDatabase::MatchExtension).name();
+    if (!AttachmentCodec::validMime(mime)) mime = QStringLiteral("application/octet-stream");
+    const RoomOptions opts = options_;
+    const QString packetId = QUuid::createUuid().toString(QUuid::WithoutBraces);
+    const quint64 version = roomVersion_;
+    const quint64 account = accountVersion_;
+    sending_ = true;
+    ++outboundGeneration_;
+    const quint64 generation = outboundGeneration_;
+    updateSendingUi(true);
+    cancelSendButton_->setEnabled(true);
+    sendProgressLabel_->setText(QStringLiteral("Чтение и шифрование файла…"));
+    sendProgressLabel_->show();
+    sendProgress_->setValue(0);
+    sendProgress_->show();
+    auto* watcher = new QFutureWatcher<PreparedAttachment>(this);
+    preparationWatcher_ = watcher;
+    connect(watcher, &QFutureWatcher<PreparedAttachment>::progressValueChanged,
+            this, [this, watcher](int value) {
+        if (preparationWatcher_ == watcher) sendProgress_->setValue(value);
+    });
+    connect(watcher, &QFutureWatcher<PreparedAttachment>::finished,
+            watcher, &QObject::deleteLater);
+    connect(watcher, &QFutureWatcher<PreparedAttachment>::finished,
+            this, [this, watcher, version, account, generation] {
+        if (preparationWatcher_ != watcher) return;
+        preparationWatcher_ = nullptr;
+        if (version != roomVersion_ || account != accountVersion_ ||
+            generation != outboundGeneration_) return;
+        const bool cancelled = watcher->isCanceled();
+        PreparedAttachment prepared;
+        if (!cancelled) {
+            try { prepared = watcher->future().result(); }
+            catch (const std::exception& e) { prepared.error = QString::fromUtf8(e.what()); }
+        }
+        if (cancelled || !prepared.ok) {
+            sending_ = false;
+            outbound_.clear();
+            updateSendingUi(false);
+            sendProgress_->hide();
+            sendProgressLabel_->hide();
+            cancelSendButton_->hide();
+            notice(cancelled ? QStringLiteral("Подготовка вложения отменена.")
+                       : QStringLiteral("Ошибка подготовки вложения: ") + prepared.error, true);
+            return;
+        }
+        outbound_ = std::move(prepared.fragments);
+        outboundPacketId_ = prepared.packetId;
         outboundText_.clear();
         outboundIsAttachment_ = true;
-        outboundAttachment_ = std::move(attachment);
+        outboundAttachment_ = std::move(prepared.attachment);
         outboundIndex_ = 0;
         outboundRetries_ = 0;
-        sending_ = true;
-        sendButton_->setEnabled(false);
-        attachButton_->setEnabled(false);
-        removeFileButton_->setEnabled(false);
-        compose_->setEnabled(false);
-        notice(QStringLiteral("Передача файла %1: %2 фрагментов.")
-                   .arg(info.fileName()).arg(outbound_.size()));
+        sendProgressLabel_->setText(QStringLiteral("Передача фрагментов: 0/%1").arg(outbound_.size()));
+        sendProgress_->setValue(0);
         sendNextFragment();
-    } catch (const std::exception& e) {
-        notice(QString::fromUtf8(e.what()), true);
-    }
+    });
+    auto future = QtConcurrent::run([path, filename, caption, mime, originalSize,
+                                      modified, opts, packetId,
+                                      session = std::move(session)](QPromise<PreparedAttachment>& promise) mutable {
+        promise.setProgressRange(0, 100);
+        PreparedAttachment result;
+        result.packetId = packetId;
+        try {
+            QFile file(path);
+            if (!file.open(QIODevice::ReadOnly) || file.size() != originalSize)
+                throw std::runtime_error("Cannot read selected file");
+            AttachmentPayload attachment;
+            attachment.filename = filename;
+            attachment.mimeType = mime;
+            attachment.caption = caption.trimmed().isEmpty() ? QString() : caption;
+            attachment.content.reserve(originalSize);
+            while (!file.atEnd()) {
+                if (promise.isCanceled()) throw std::runtime_error("Operation cancelled");
+                const QByteArray chunk = file.read(1024 * 1024);
+                if (chunk.isEmpty() && !file.atEnd())
+                    throw std::runtime_error("File read error");
+                attachment.content.append(chunk);
+                promise.setProgressValue(int(20.0 * attachment.content.size() /
+                                              std::max<qint64>(1, originalSize)));
+            }
+            if (file.error() != QFileDevice::NoError ||
+                attachment.content.size() != originalSize ||
+                QFileInfo(path).lastModified() != modified)
+                throw std::runtime_error("File changed while reading");
+            if (promise.isCanceled()) throw std::runtime_error("Operation cancelled");
+            const QByteArray packet = ChatCrypto::sealAttachmentDetached(
+                attachment, opts, session, [&](std::size_t done, std::size_t total) {
+                    promise.setProgressValue(20 + int(65.0 * double(done) /
+                                              double(std::max<std::size_t>(1,total))));
+                    return !promise.isCanceled();
+                });
+            if (promise.isCanceled()) throw std::runtime_error("Operation cancelled");
+            result.fragments = ChatCrypto::fragmentPacket(packet, packetId,
+                [&](std::size_t done, std::size_t total) {
+                    promise.setProgressValue(85 + int(15.0 * double(done) /
+                                              double(std::max<std::size_t>(1,total))));
+                    return !promise.isCanceled();
+                });
+            result.attachment = std::move(attachment);
+            result.ok = true;
+        } catch (const std::exception& e) {
+            result.error = QString::fromUtf8(e.what());
+        }
+        promise.addResult(std::move(result));
+    });
+    watcher->setFuture(future);
 }
 
 void MainWindow::sendNextFragment() {
-    if (!sending_ || roomId_.isEmpty()) return;
+    if (!sending_ || roomId_.isEmpty() || preparationWatcher_) return;
     if (outboundIndex_ >= outbound_.size()) {
         sending_ = false;
-        sendButton_->setEnabled(crypto_->ready());
-        attachButton_->setEnabled(crypto_->ready());
-        removeFileButton_->setEnabled(true);
-        compose_->setEnabled(true);
+        updateSendingUi(false);
+        sendProgress_->setValue(100);
+        sendProgressLabel_->setText(QStringLiteral("Все фрагменты подтверждены RabbitMQ"));
+        cancelSendButton_->hide();
         const bool saved = outboundIsAttachment_
             ? appendAttachmentMessage(QStringLiteral("Вы"), outboundAttachment_, true,
                                       outboundPacketId_)
@@ -1184,8 +1508,8 @@ void MainWindow::sendNextFragment() {
         if (saved) {
             if (outboundIsAttachment_) clearStagedAttachment();
             compose_->clear();
-            notice(QStringLiteral("Пакет сохранён в SQLite и передан транспорту. "
-                                  "Подтверждение доставки пока отсутствует."));
+            notice(QStringLiteral("Все фрагменты подтверждены брокером и пакет сохранён в SQLite. "
+                                  "Подтверждение получения собеседником пока отсутствует."));
         }
         outbound_.clear();
         outboundText_.clear();
@@ -1195,57 +1519,84 @@ void MainWindow::sendNextFragment() {
         return;
     }
     const quint64 version = roomVersion_;
+    const quint64 generation = outboundGeneration_;
     api_.post(roomPath(QStringLiteral("/fragments")), outbound_.at(outboundIndex_),
-              [this, version](const ApiResponse& response) {
-        if (version != roomVersion_ || !sending_) return;
+              [this, version, generation](const ApiResponse& response) {
+        if (version != roomVersion_ || generation != outboundGeneration_ || !sending_) return;
         const QString status = idFrom(response.data, "status");
-        if (response.status == 202 && status == QStringLiteral("queue_initializing")) {
-            if (++outboundRetries_ > 12) {
+        if (response.status == 202 &&
+            (status == QStringLiteral("queue_initializing") ||
+             status == QStringLiteral("broker_confirm_pending"))) {
+            if (++outboundRetries_ > 100) {
+                requestOutboundCancellation(roomId_, outboundPacketId_);
                 sending_ = false;
-                sendButton_->setEnabled(crypto_->ready());
-                attachButton_->setEnabled(crypto_->ready());
-                removeFileButton_->setEnabled(true);
-                compose_->setEnabled(true);
-                notice(QStringLiteral("Очередь не готова. Часть фрагментов могла быть отправлена."), true);
+                updateSendingUi(false);
+                cancelSendButton_->hide();
+                outbound_.clear();
+                outboundAttachment_ = {};
+                notice(QStringLiteral("Нет подтверждения RabbitMQ для фрагмента. "
+                                      "Передача остановлена, возможна частичная доставка."), true);
                 return;
             }
-            QTimer::singleShot(700, this, [this, version] {
-                if (roomVersion_ == version) sendNextFragment();
+            const int delay = status == QStringLiteral("queue_initializing") ? 700 : 200;
+            QTimer::singleShot(delay, this, [this, version, generation] {
+                if (roomVersion_ == version && outboundGeneration_ == generation && sending_)
+                    sendNextFragment();
             });
             return;
         }
-        if (!response.ok() || status != QStringLiteral("submitted_to_transport")) {
+        if (!response.ok() || status != QStringLiteral("broker_confirmed")) {
+            if (response.status != 409)
+                requestOutboundCancellation(roomId_, outboundPacketId_);
             sending_ = false;
-            sendButton_->setEnabled(crypto_->ready());
-            attachButton_->setEnabled(crypto_->ready());
-            removeFileButton_->setEnabled(true);
-            compose_->setEnabled(true);
+            updateSendingUi(false);
+            cancelSendButton_->hide();
+            outbound_.clear();
+            outboundAttachment_ = {};
             notice(QStringLiteral("Отправка остановлена: %1. Возможна частичная доставка.")
                        .arg(response.error.isEmpty() ? status : response.error), true);
             return;
         }
         ++outboundIndex_;
         outboundRetries_ = 0;
+        if (outboundIsAttachment_) {
+            sendProgress_->setValue(int(100.0 * outboundIndex_ /
+                                        std::max<qsizetype>(1, outbound_.size())));
+            sendProgressLabel_->setText(QStringLiteral("Передача фрагментов: %1/%2")
+                .arg(outboundIndex_).arg(outbound_.size()));
+        }
         sendNextFragment();
     });
 }
 
 void MainWindow::pollFragments() {
+    // Pause is per packet. Other encrypted packets continue arriving.
+    // Pausing skips decryption only; each staged chunk is still ACKed.
     if (pollBusy_ || roomId_.isEmpty() || !crypto_->ready()) return;
     pollBusy_ = true;
     const quint64 version = roomVersion_;
     api_.get(roomPath(QStringLiteral("/fragments")), [this, version](const ApiResponse& response) {
         if (version != roomVersion_) return;
         pollBusy_ = false;
-        if (response.status == 202) return;
         if (!response.ok()) { notice(response.error, true); return; }
+        const QJsonArray cancelled = response.data.value(QStringLiteral("cancelled_packet_ids")).toArray();
+        for (const auto& idValue : cancelled)
+            if (idValue.isString()) handleCancelledPacket(idValue.toString());
+        if (response.status == 202) return;
         const QJsonArray fragments = response.data.value(QStringLiteral("fragments")).toArray();
+        qsizetype beforeBytes = 0;
+        for (auto it = packets_.cbegin(); it != packets_.cend(); ++it)
+            beforeBytes += it.value().bytes;
         for (const auto& item : fragments)
             receiveFragment(item.toObject());
+        qsizetype afterBytes = 0;
+        for (auto it = packets_.cbegin(); it != packets_.cend(); ++it)
+            afterBytes += it.value().bytes;
         // Large encrypted files may take >1000 fragments. Fetch the next
         // page promptly while reassembly is still in progress; idle chats
         // keep the ordinary 1400-ms DH/session timer.
-        if (!fragments.isEmpty() && !packets_.isEmpty()) {
+        // Do not spin on duplicates or deliberately paused fragments.
+        if (afterBytes > beforeBytes && !packets_.isEmpty()) {
             QTimer::singleShot(300, this, [this, version] {
                 if (roomVersion_ == version && !pollBusy_ && crypto_->ready())
                     pollFragments();
@@ -1255,7 +1606,8 @@ void MainWindow::pollFragments() {
 }
 
 void MainWindow::acknowledge(const QString& receipt) {
-    if (roomId_.isEmpty() || QUuid(receipt).isNull() || queuedAckIds_.contains(receipt)) return;
+    if (roomId_.isEmpty() || QUuid(receipt).isNull() || seenAckIds_.contains(receipt)) return;
+    seenAckIds_.insert(receipt);
     queuedAckIds_.insert(receipt);
     ackQueue_.append(PendingAck{roomId_, receipt, 0});
     processAckQueue();
@@ -1282,10 +1634,11 @@ void MainWindow::processAckQueue() {
         if (++ackQueue_.first().retries <= 3) {
             QTimer::singleShot(500, this, [this] { processAckQueue(); });
         } else {
-            queuedAckIds_.remove(ackQueue_.first().receiptId);
-            ackQueue_.removeFirst();
-            notice(QStringLiteral("Не удалось подтвердить фрагмент: ") + response.error, true);
-            processAckQueue(); // unacked broker entry will be redelivered
+            // Do not silently abandon receipt ACKs; the stored part is durable
+            // but unacked AMQP deliveries would otherwise hit the QoS ceiling.
+            if (ackQueue_.first().retries % 10 == 0)
+                notice(QStringLiteral("Ожидаем доступности ACK RabbitMQ: ") + response.error, true);
+            QTimer::singleShot(3000, this, [this] { processAckQueue(); });
         }
     });
 }
@@ -1327,60 +1680,201 @@ void MainWindow::receiveFragment(const QJsonObject& obj) {
         pending.bytes += chunk.size();
         pending.chunks[index] = chunk;
     }
-    if (!pending.receipts[index].contains(receipt)) pending.receipts[index].append(receipt);
-    for (const auto& part : pending.chunks) if (part.isEmpty()) return;
-
-    QByteArray packet;
-    packet.reserve(pending.bytes);
-    for (const auto& part : pending.chunks) packet.append(part);
-    OpenedChatPacket opened;
-    QString matchedEpoch = sessionEpoch_;
-    bool authenticated = false;
-    try {
-        opened = crypto_->openPacket(packet, options_);
-        authenticated = true;
-    } catch (const std::exception&) {
-        // A delayed message may have been sealed before the peer rejoined or
-        // restarted. Never ignore HMAC; validate against previous session keys.
-        for (const PreviousKey& old : previousRoomKeys_.value(roomId_)) {
-            if (!old.crypto || !old.crypto->ready()) continue;
-            try {
-                opened = old.crypto->openPacket(packet, options_);
-                matchedEpoch = old.epoch;
-                authenticated = true;
-                break;
-            } catch (const std::exception&) {}
-        }
-    }
-    if (!authenticated) {
-        const bool firstError = !undecryptablePackets_[roomId_].contains(id);
-        undecryptablePackets_[roomId_].insert(id);
-        discardButton_->setEnabled(true);
-        if (firstError) notice(QStringLiteral(
-            "Пакет %1 не прошёл HMAC ни с текущим, ни с сохранёнными ключами. "
-            "Возможно, он из сеанса до перезапуска или был повреждён. "
-            "Не подтверждён; при необходимости удалите его вручную.").arg(id), true);
+    QString stagingError;
+    if (!historyStore_.stageFragment(roomId_, StagedFragment{id, sender, index, total, chunk},
+                                      &stagingError)) {
+        // Do not ACK an uncommitted fragment; the broker can redeliver it.
+        notice(QStringLiteral("Не удалось сохранить фрагмент в SQLite: ") + stagingError, true);
         return;
     }
-    {
-        QStringList receipts;
-        for (auto it = pending.receipts.cbegin(); it != pending.receipts.cend(); ++it)
-            receipts.append(it.value());
-        // Never ACK or mark a packet complete before its plaintext has been
-        // durably stored as authenticated, encrypted local history.
-        const bool stored = opened.isAttachment
-            ? appendAttachmentMessage(QStringLiteral("Собеседник"), opened.attachment, false, id)
-            : appendMessage(QStringLiteral("Собеседник"), opened.text, false, id);
-        if (!stored) return;
-        packets_.remove(id);
-        undecryptablePackets_[roomId_].remove(id);
-        discardButton_->setEnabled(!undecryptablePackets_.value(roomId_).isEmpty());
-        if (completed_.size() >= 512) completed_.clear();
-        completed_.insert(id);
-        if (matchedEpoch != sessionEpoch_)
-            notice(QStringLiteral("Получено запоздавшее сообщение из предыдущего DH-сеанса."));
-        for (const QString& receiptId : receipts) acknowledge(receiptId);
+    // SQLite has committed encrypted bytes, so a broker ACK cannot lose the
+    // part on a crash. The completed packet's HMAC is checked later.
+    acknowledge(receipt);
+    if (receivingPacketId_.isEmpty() && !receiveWatcher_) receivingPacketId_ = id;
+    if (receivingPacketId_ == id && !receiveWatcher_ && !pausedPackets_.contains(id)) {
+        int received = 0;
+        for (const auto& part : pending.chunks) if (!part.isEmpty()) ++received;
+        receiveProgress_->setValue(int(100.0 * received / pending.total));
+        receiveProgressLabel_->setText(QStringLiteral("Получение фрагментов: %1/%2")
+                                        .arg(received).arg(pending.total));
+        receiveProgress_->show();
+        receiveProgressLabel_->show();
+        cancelReceiveButton_->setText(QStringLiteral("Приостановить получение"));
+        cancelReceiveButton_->show();
+        cancelReceiveButton_->setEnabled(true);
+        discardReceiveButton_->show();
+        discardReceiveButton_->setEnabled(true);
     }
+    tryStartReadyPacket();
+}
+
+void MainWindow::showStagedProgress() {
+    if (roomId_.isEmpty() || !receivingPacketId_.isEmpty() || receiveWatcher_) return;
+    for (auto it = packets_.cbegin(); it != packets_.cend(); ++it) {
+        if (completed_.contains(it.key()) || it.value().total < 1) continue;
+        int received = 0;
+        for (const auto& part : it.value().chunks)
+            if (!part.isEmpty()) ++received;
+        receivingPacketId_ = it.key();
+        receiveProgress_->setValue(int(100.0 * received / it.value().total));
+        receiveProgressLabel_->setText(QStringLiteral("Сохранено в SQLite: %1/%2 фрагментов")
+                                          .arg(received).arg(it.value().total));
+        cancelReceiveButton_->setText(QStringLiteral("Приостановить получение"));
+        cancelReceiveButton_->setEnabled(true);
+        receiveProgressLabel_->show();
+        receiveProgress_->show();
+        cancelReceiveButton_->show();
+        discardReceiveButton_->setEnabled(true);
+        discardReceiveButton_->show();
+        break;
+    }
+}
+
+void MainWindow::tryStartReadyPacket() {
+    if (receiveWatcher_ || roomId_.isEmpty() || !crypto_->ready()) return;
+    QString packetId;
+    QByteArray packet;
+    for (auto it = packets_.cbegin(); it != packets_.cend(); ++it) {
+        if (pausedPackets_.contains(it.key()) ||
+            undecryptablePackets_.value(roomId_).contains(it.key())) continue;
+        bool complete = it.value().total > 0;
+        for (const auto& part : it.value().chunks) {
+            if (part.isEmpty()) { complete = false; break; }
+        }
+        if (!complete) continue;
+        packetId = it.key();
+        packet.reserve(it.value().bytes);
+        for (const auto& part : it.value().chunks) packet.append(part);
+        break;
+    }
+    if (packetId.isEmpty()) return;
+    struct KeyCandidate {
+        QString epoch;
+        ChatCrypto::SessionSnapshot session;
+    };
+    QList<KeyCandidate> candidates;
+    try {
+        candidates.append(KeyCandidate{sessionEpoch_, crypto_->snapshot()});
+        for (const PreviousKey& previous : previousRoomKeys_.value(roomId_)) {
+            if (previous.crypto && previous.crypto->ready())
+                candidates.append(KeyCandidate{previous.epoch, previous.crypto->snapshot()});
+        }
+    } catch (const std::exception& e) {
+        notice(QString::fromUtf8(e.what()), true);
+        return;
+    }
+    const QString incomingRoom = roomId_;
+    const RoomOptions options = options_;
+    const quint64 version = roomVersion_;
+    const quint64 account = accountVersion_;
+    receivingPacketId_ = packetId;
+    receiveProgress_->setValue(0);
+    receiveProgress_->show();
+    receiveProgressLabel_->setText(QStringLiteral("Проверка HMAC и расшифрование…"));
+    receiveProgressLabel_->show();
+    cancelReceiveButton_->setText(QStringLiteral("Приостановить получение"));
+    cancelReceiveButton_->setEnabled(true);
+    cancelReceiveButton_->show();
+    discardReceiveButton_->show();
+
+    auto* watcher = new QFutureWatcher<ReceivedPacket>(this);
+    receiveWatcher_ = watcher;
+    connect(watcher, &QFutureWatcher<ReceivedPacket>::progressValueChanged,
+            this, [this, watcher](int value) {
+        if (receiveWatcher_ == watcher) receiveProgress_->setValue(value);
+    });
+    connect(watcher, &QFutureWatcher<ReceivedPacket>::finished, watcher, &QObject::deleteLater);
+    connect(watcher, &QFutureWatcher<ReceivedPacket>::finished, this,
+            [this, watcher, version, account, incomingRoom, packetId] {
+        if (receiveWatcher_ != watcher) return;
+        receiveWatcher_ = nullptr;
+        if (version != roomVersion_ || account != accountVersion_ || roomId_ != incomingRoom)
+            return;
+        if (watcher->isCanceled()) {
+            pausedPackets_.insert(packetId);
+            cancelReceiveButton_->setText(QStringLiteral("Возобновить получение"));
+            cancelReceiveButton_->setEnabled(true);
+            receiveProgressLabel_->setText(QStringLiteral("Получение приостановлено (без ACK)"));
+            return;
+        }
+        ReceivedPacket result;
+        try { result = watcher->future().result(); }
+        catch (const std::exception& e) { result.error = QString::fromUtf8(e.what()); }
+        if (!result.authenticated) {
+            const bool firstError = !undecryptablePackets_[roomId_].contains(packetId);
+            undecryptablePackets_[roomId_].insert(packetId);
+            discardButton_->setEnabled(true);
+            if (firstError) notice(QStringLiteral(
+                "Пакет %1 не прошёл HMAC ни с одним доступным DH-ключом. "
+                "Не подтверждён; при необходимости удалите его вручную.").arg(packetId), true);
+        } else {
+            const auto it = packets_.constFind(packetId);
+            if (it != packets_.cend()) {
+                // Fragments were individually committed to SQLite and ACKed.
+                // Now authenticate the complete packet and save its message.
+                const bool stored = result.opened.isAttachment
+                    ? appendAttachmentMessage(QStringLiteral("Собеседник"),
+                                              result.opened.attachment, false, packetId)
+                    : appendMessage(QStringLiteral("Собеседник"), result.opened.text,
+                                    false, packetId);
+                if (!stored) {
+                    // No ACK on failed SQLite persistence; pause instead of
+                    // decrypting this same 50-MiB packet in an endless loop.
+                    pausedPackets_.insert(packetId);
+                    receivingPacketId_ = packetId;
+                    cancelReceiveButton_->setText(QStringLiteral("Возобновить получение"));
+                    cancelReceiveButton_->setEnabled(true);
+                    receiveProgressLabel_->setText(QStringLiteral("Сохранение не удалось — получение приостановлено"));
+                    receiveProgress_->setValue(100);
+                    return;
+                }
+                if (stored) {
+                    packets_.remove(packetId);
+                    undecryptablePackets_[roomId_].remove(packetId);
+                    discardButton_->setEnabled(!undecryptablePackets_.value(roomId_).isEmpty());
+                    if (completed_.size() >= 512) completed_.clear();
+                    completed_.insert(packetId);
+                    if (result.epoch != sessionEpoch_)
+                        notice(QStringLiteral("Получено сообщение из предыдущего DH-сеанса."));
+                    QString cleanupError;
+                    if (!historyStore_.discardStagedPacket(roomId_, packetId, &cleanupError))
+                        notice(QStringLiteral("Не удалось очистить временные фрагменты: ") + cleanupError, true);
+                }
+            }
+        }
+        receivingPacketId_.clear();
+        receiveProgress_->hide();
+        receiveProgressLabel_->hide();
+        cancelReceiveButton_->hide();
+        discardReceiveButton_->hide();
+        tryStartReadyPacket();
+    });
+    auto future = QtConcurrent::run([packet = std::move(packet), options,
+                                      candidates = std::move(candidates)](
+                                      QPromise<ReceivedPacket>& promise) mutable {
+        promise.setProgressRange(0, 100);
+        ReceivedPacket result;
+        for (const auto& candidate : candidates) {
+            if (promise.isCanceled()) break;
+            try {
+                result.opened = ChatCrypto::openPacketDetached(
+                    packet, options, candidate.session,
+                    [&](std::size_t done, std::size_t total) {
+                        promise.setProgressValue(int(100.0 * double(done) /
+                                   double(std::max<std::size_t>(1, total))));
+                        return !promise.isCanceled();
+                    });
+                if (promise.isCanceled()) break;
+                result.authenticated = true;
+                result.epoch = candidate.epoch;
+                break;
+            } catch (const std::exception& e) {
+                result.error = QString::fromUtf8(e.what());
+            }
+        }
+        promise.addResult(std::move(result));
+    });
+    watcher->setFuture(future);
 }
 
 void MainWindow::discardUndecryptable() {
@@ -1395,18 +1889,25 @@ void MainWindow::discardUndecryptable() {
             .arg(ids.size()),
         QMessageBox::Yes | QMessageBox::No, QMessageBox::No);
     if (answer != QMessageBox::Yes) return;
-    int ackCount = 0;
+    int discardCount = 0;
     for (const QString& packetId : ids) {
         const auto it = packets_.constFind(packetId);
         if (it == packets_.cend()) continue;
-        for (auto receipts = it->receipts.cbegin(); receipts != it->receipts.cend(); ++receipts)
-            for (const QString& receipt : receipts.value()) { acknowledge(receipt); ++ackCount; }
+        QString cleanupError;
+        if (!historyStore_.discardStagedPacket(roomId_, packetId, &cleanupError)) {
+            notice(QStringLiteral("Не удалось очистить временные фрагменты: ") + cleanupError, true);
+            continue;
+        }
         packets_.remove(packetId);
+        pausedPackets_.remove(packetId);
+        ++discardCount;
+        if (completed_.size() > 1024) completed_.clear();
+        completed_.insert(packetId);
     }
-    undecryptablePackets_.remove(roomId_);
-    discardButton_->setEnabled(false);
-    notice(QStringLiteral("Отправлено %1 подтверждений удаления. Эти пакеты не расшифрованы.")
-               .arg(ackCount));
+    for (const QString& id : completed_) undecryptablePackets_[roomId_].remove(id);
+    discardButton_->setEnabled(!undecryptablePackets_.value(roomId_).isEmpty());
+    notice(QStringLiteral("Удалено %1 непроверенных пакетов из локального хранилища.")
+               .arg(discardCount));
 }
 
 } // namespace hyro::client

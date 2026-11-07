@@ -46,6 +46,18 @@ bool sameOptions(const crypto::MessageOptions& a, const crypto::MessageOptions& 
 }
 }
 
+ChatCrypto::SessionSnapshot::~SessionSnapshot() {
+    std::fill(key.begin(), key.end(), 0);
+}
+
+ChatCrypto::SessionSnapshot ChatCrypto::snapshot() const {
+    if (!ready()) throw std::runtime_error("Peer key not available yet");
+    SessionSnapshot result;
+    result.key = sessionKey_;
+    result.context = context_;
+    return result;
+}
+
 ChatCrypto::~ChatCrypto() { reset(); }
 
 void ChatCrypto::reset() noexcept {
@@ -99,18 +111,35 @@ QByteArray ChatCrypto::sealText(const QString& text, const RoomOptions& options)
 }
 
 QByteArray ChatCrypto::sealAttachment(const AttachmentPayload& file,
-                                       const RoomOptions& options) const {
-    if (!ready()) throw std::runtime_error("Peer key not available yet");
+                                      const RoomOptions& options) const {
+    return sealAttachmentDetached(file, options, snapshot());
+}
+
+QByteArray ChatCrypto::sealAttachmentDetached(const AttachmentPayload& file,
+                                              const RoomOptions& options,
+                                              const SessionSnapshot& session,
+                                              crypto::BlockProgress progress) {
+    if (session.key.size() != 32 || session.context.isEmpty())
+        throw std::runtime_error("Invalid detached DH session");
     const QByteArray data = AttachmentCodec::encode(file);
-    return toQt(crypto::SecureMessage::seal(bytes(data), sessionKey_,
-                                            messageOptions(options), bytes(context_)));
+    return toQt(crypto::SecureMessage::seal(bytes(data), session.key,
+                           messageOptions(options), bytes(session.context), std::move(progress)));
 }
 
 OpenedChatPacket ChatCrypto::openPacket(const QByteArray& packet,
                                         const RoomOptions& options) const {
-    if (!ready() || packet.size() < 89 || packet.size() > AttachmentCodec::maxSealedBytes)
+    return openPacketDetached(packet, options, snapshot());
+}
+
+OpenedChatPacket ChatCrypto::openPacketDetached(const QByteArray& packet,
+                                                const RoomOptions& options,
+                                                const SessionSnapshot& session,
+                                                crypto::BlockProgress progress) {
+    if (session.key.size() != 32 || session.context.isEmpty() ||
+        packet.size() < 89 || packet.size() > AttachmentCodec::maxSealedBytes)
         throw std::runtime_error("Invalid received encrypted packet");
-    const auto opened = crypto::SecureMessage::open(bytes(packet), sessionKey_, bytes(context_));
+    const auto opened = crypto::SecureMessage::open(
+        bytes(packet), session.key, bytes(session.context), std::move(progress));
     if (!sameOptions(opened.options, messageOptions(options)))
         throw std::runtime_error("Cipher, mode or padding mismatch");
     const QByteArray plaintext = toQt(opened.plaintext);
@@ -151,17 +180,22 @@ QByteArray ChatCrypto::expectedContext(const QString& roomId,
 }
 
 QList<QJsonObject> ChatCrypto::fragmentPacket(const QByteArray& packet,
-                                             const QString& packetId) {
+                                             const QString& packetId,
+                                             crypto::BlockProgress progress) {
     if (packet.isEmpty() || packet.size() > AttachmentCodec::maxSealedBytes || QUuid(packetId).isNull())
         throw std::invalid_argument("Invalid encrypted packet or packet ID");
     QList<QJsonObject> fragments;
     const int total = int((packet.size() + chunkBytes - 1) / chunkBytes);
     for (int i = 0; i < total; ++i) {
+        if (progress && !progress(std::size_t(i), std::size_t(total)))
+            throw std::runtime_error("Operation cancelled");
         const QByteArray chunk = packet.mid(qsizetype(i) * chunkBytes, chunkBytes);
         fragments.append(QJsonObject{{"packet_id", packetId}, {"index", i},
                                      {"total", total},
                                      {"ciphertext_base64", QString::fromLatin1(chunk.toBase64())}});
     }
+    if (progress && !progress(std::size_t(total), std::size_t(total)))
+        throw std::runtime_error("Operation cancelled");
     return fragments;
 }
 

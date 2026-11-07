@@ -23,6 +23,8 @@
 #include <QUrlQuery>
 #include <QSqlDatabase>
 #include <QSqlError>
+#include <QSqlQuery>
+#include <QUuid>
 #include <QTcpServer>
 #include <QDebug>
 
@@ -160,6 +162,19 @@ int main(int argc, char* argv[]) {
     }
     RoomSessions roomSessions;
 #ifdef HYROGRAMM_ENABLE_RABBITMQ
+    // Packet cancellation survives server restarts. The cancel record includes
+    // a recipient scoped to the authenticated sender's *other* room member.
+    QSqlQuery cancelSchema(db);
+    if (!cancelSchema.exec(QStringLiteral(
+            "CREATE TABLE IF NOT EXISTS cancelled_fragments("
+            "room_id BIGINT NOT NULL, recipient_id BIGINT NOT NULL, "
+            "sender_id BIGINT NOT NULL, packet_id UUID NOT NULL, "
+            "cancelled_at TIMESTAMPTZ NOT NULL DEFAULT now(), "
+            "PRIMARY KEY(room_id, recipient_id, packet_id))"))) {
+        qCritical() << "Cannot initialize packet cancellations:" << cancelSchema.lastError().text();
+        return 1;
+    }
+
     std::unique_ptr<hyro::server::RabbitRelay> broker;
     const QString brokerUser = qEnvironmentVariable("HYRO_AMQP_USER");
     const QString brokerPassword = qEnvironmentVariable("HYRO_AMQP_PASSWORD");
@@ -171,6 +186,18 @@ int main(int argc, char* argv[]) {
         config.port = environmentOr("HYRO_AMQP_PORT", "5672").toUShort();
         config.vhost = environmentOr("HYRO_AMQP_VHOST", "/");
         broker = std::make_unique<hyro::server::RabbitRelay>(config);
+        // Restore tombstones before opening the AMQP connection. Otherwise
+        // old cancelled fragments would be offered again after a restart.
+        QSqlQuery cancelled(db);
+        if (!cancelled.exec(QStringLiteral(
+                "SELECT room_id, recipient_id, packet_id FROM cancelled_fragments"))) {
+            qCritical() << "Cannot restore packet cancellation markers:" << cancelled.lastError().text();
+            return 1;
+        }
+        while (cancelled.next())
+            broker->cancelPacket(cancelled.value(0).toLongLong(),
+                                 cancelled.value(1).toLongLong(),
+                                 cancelled.value(2).toUuid().toString(QUuid::WithoutBraces));
         broker->start();
     } else {
         qWarning() << "RabbitMQ transport disabled: set HYRO_AMQP_USER and HYRO_AMQP_PASSWORD";
@@ -182,7 +209,7 @@ int main(int argc, char* argv[]) {
     QHttpServer http;
     http.route("/health", []() {
         return QJsonObject{{"service", "HyroGrammServer"}, {"status", "ok"},
-                           {"version", "0.5.0"}};
+                           {"version", "0.6.1"}};
     });
 
     http.route("/api/auth/register", QHttpServerRequest::Method::Post,
@@ -542,7 +569,7 @@ int main(int argc, char* argv[]) {
 
 #ifdef HYROGRAMM_ENABLE_RABBITMQ
     // Stage 8: the broker transports opaque ciphertext fragments only.
-    // NOTE: publishing is asynchronous. HTTP 202 is not a RabbitMQ publisher-confirm.
+    // The sender advances only after a broker publisher-confirm for each fragment.
     http.route("/api/rooms/<arg>/fragments", QHttpServerRequest::Method::Post,
                [authorizedRoom, roomError, &store, &roomSessions, &broker](
                    const QString& idText, const QHttpServerRequest& request) -> QHttpServerResponse {
@@ -561,13 +588,91 @@ int main(int argc, char* argv[]) {
         if (!hyro::server::decodeFragmentInput(request.body(), &fragment))
             return errorResponse("Invalid packet_id, index, total or ciphertext_base64", Status::BadRequest);
         const qint64 recipient = me.id == room.creatorId ? room.peerId : room.creatorId;
+        if (broker->isCancelled(room.id, recipient, fragment.packetId))
+            return errorResponse("Packet already cancelled", Status::Conflict);
         if (!broker->ensureInbox(room.id, recipient, false))
             return QHttpServerResponse(QJsonObject{{"status", "queue_initializing"}}, Status::Accepted);
-        const QByteArray serialized = hyro::server::makeFragmentEnvelope(fragment, me.id);
-        if (!broker->publish(room.id, recipient, serialized))
-            return errorResponse("Could not queue fragment", Status::ServiceUnavailable);
-        return QHttpServerResponse(QJsonObject{{"status", "submitted_to_transport"},
+        const auto publication = broker->publicationState(
+            room.id, recipient, fragment.packetId, fragment.index);
+        if (publication == hyro::server::RabbitRelay::PublishState::Confirmed)
+            return QHttpServerResponse(QJsonObject{{"status", "broker_confirmed"},
                 {"packet_id", fragment.packetId}, {"index", fragment.index}}, Status::Accepted);
+        if (publication == hyro::server::RabbitRelay::PublishState::Unknown) {
+            const QByteArray serialized = hyro::server::makeFragmentEnvelope(fragment, me.id);
+            if (!broker->publish(room.id, recipient, fragment.packetId,
+                                 fragment.index, serialized))
+                return errorResponse("Could not queue fragment", Status::ServiceUnavailable);
+        }
+        // Sender must retry the SAME packet/index until a real broker ACK.
+        // The server deduplicates these retries while a confirm is pending.
+        return QHttpServerResponse(QJsonObject{{"status", "broker_confirm_pending"},
+            {"packet_id", fragment.packetId}, {"index", fragment.index}}, Status::Accepted);
+    });
+
+    http.route("/api/rooms/<arg>/fragments/<arg>/cancel", QHttpServerRequest::Method::Post,
+               [authorizedRoom, roomError, &store, &db, &broker](
+                   const QString& idText, const QString& packetText,
+                   const QHttpServerRequest& request) -> QHttpServerResponse {
+        RoomInfo room;
+        const Status check = authorizedRoom(idText, request, &room);
+        if (check != Status::Ok) return roomError(check);
+        Account me;
+        if (!authenticated(request, store, &me)) return roomError(Status::Unauthorized);
+        if (!broker) return errorResponse("RabbitMQ transport disabled", Status::ServiceUnavailable);
+        const QUuid uuid(packetText);
+        if (uuid.isNull()) return errorResponse("Invalid packet ID", Status::BadRequest);
+        const qint64 recipient = me.id == room.creatorId ? room.peerId : room.creatorId;
+        const QString packetId = uuid.toString(QUuid::WithoutBraces);
+        QSqlQuery query(db);
+        if (!query.prepare(QStringLiteral(
+                "INSERT INTO cancelled_fragments(room_id, recipient_id, sender_id, packet_id) "
+                "VALUES(:room, :recipient, :sender, :packet) "
+                "ON CONFLICT(room_id, recipient_id, packet_id) DO NOTHING")))
+            return errorResponse("Cannot prepare cancellation", Status::InternalServerError);
+        query.bindValue(QStringLiteral(":room"), room.id);
+        query.bindValue(QStringLiteral(":recipient"), recipient);
+        query.bindValue(QStringLiteral(":sender"), me.id);
+        query.bindValue(QStringLiteral(":packet"), packetId);
+        if (!query.exec())
+            return errorResponse("Cannot persist cancellation", Status::InternalServerError);
+        broker->cancelPacket(room.id, recipient, packetId);
+        return QHttpServerResponse(QJsonObject{{"status", "cancelled"},
+                                               {"packet_id", packetId}});
+    });
+
+    // The recipient may reject one incomplete packet without clearing the
+    // shared room inbox. The peer sender is notified on the next HTTP POST.
+    http.route("/api/rooms/<arg>/fragments/<arg>/reject", QHttpServerRequest::Method::Post,
+               [authorizedRoom, roomError, &store, &roomSessions, &db, &broker](
+                   const QString& idText, const QString& packetText,
+                   const QHttpServerRequest& request) -> QHttpServerResponse {
+        RoomInfo room;
+        const Status check = authorizedRoom(idText, request, &room);
+        if (check != Status::Ok) return roomError(check);
+        Account me;
+        if (!authenticated(request, store, &me)) return roomError(Status::Unauthorized);
+        if (!roomSessions.isJoined(room, me.id, bearerDigest(request)))
+            return errorResponse("Join room before rejecting", Status::Conflict);
+        if (!broker) return errorResponse("RabbitMQ transport disabled", Status::ServiceUnavailable);
+        const QUuid uuid(packetText);
+        if (uuid.isNull()) return errorResponse("Invalid packet ID", Status::BadRequest);
+        const QString packetId = uuid.toString(QUuid::WithoutBraces);
+        QSqlQuery query(db);
+        if (!query.prepare(QStringLiteral(
+                "INSERT INTO cancelled_fragments(room_id, recipient_id, sender_id, packet_id) "
+                "VALUES(:room, :recipient, :sender, :packet) "
+                "ON CONFLICT(room_id, recipient_id, packet_id) DO NOTHING")))
+            return errorResponse("Cannot prepare cancellation", Status::InternalServerError);
+        query.bindValue(QStringLiteral(":room"), room.id);
+        query.bindValue(QStringLiteral(":recipient"), me.id);
+        query.bindValue(QStringLiteral(":sender"),
+                        me.id == room.creatorId ? room.peerId : room.creatorId);
+        query.bindValue(QStringLiteral(":packet"), packetId);
+        if (!query.exec())
+            return errorResponse("Cannot persist cancellation", Status::InternalServerError);
+        broker->cancelPacket(room.id, me.id, packetId);
+        return QHttpServerResponse(QJsonObject{{"status", "cancelled"},
+                                               {"packet_id", packetId}});
     });
 
     http.route("/api/rooms/<arg>/fragments", QHttpServerRequest::Method::Get,
@@ -582,11 +687,14 @@ int main(int argc, char* argv[]) {
             return errorResponse("Join room before receiving", Status::Conflict);
         if (!broker || !broker->ready())
             return errorResponse("RabbitMQ unavailable", Status::ServiceUnavailable);
+        const QJsonArray cancelled = broker->cancellations(room.id, me.id);
         if (!broker->ensureInbox(room.id, me.id, true))
             return QHttpServerResponse(QJsonObject{{"status", "queue_initializing"},
-                                                 {"fragments", QJsonArray{}}}, Status::Accepted);
+                                                 {"fragments", QJsonArray{}},
+                                                 {"cancelled_packet_ids", cancelled}}, Status::Accepted);
         return QHttpServerResponse(QJsonObject{{"status", "ok"},
-                                             {"fragments", broker->pending(room.id, me.id)}});
+                                             {"fragments", broker->pending(room.id, me.id)},
+                                             {"cancelled_packet_ids", cancelled}});
     });
 
     http.route("/api/rooms/<arg>/fragments/<arg>/ack", QHttpServerRequest::Method::Post,

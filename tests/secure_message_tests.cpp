@@ -106,6 +106,45 @@ void test_tamper() {
     std::cout << "PASS: tampered header/ciphertext/tag, wrong key/AAD, invalid lengths rejected\n";
 }
 
+void test_progress_and_cancellation() {
+    const auto key = secure_random(32);
+    const auto data = sample(1024 * 1024);
+    for (const auto mode : {encryptionMethods::CBC, encryptionMethods::CTR,
+                            encryptionMethods::CFB, encryptionMethods::Random_Delta}) {
+        const MessageOptions opts{CipherId::RC6, mode, paddingMethods::PKCS7};
+        std::size_t last = 0;
+        std::size_t total = 0;
+        const auto packet = SecureMessage::seal(data, key, opts, {},
+            [&](std::size_t done, std::size_t count) {
+                check(done >= last && count > 0, "encryption progress not monotonic");
+                last = done;
+                total = count;
+                return true;
+            });
+        check(total > 0 && last == total, "encryption did not reach 100 percent");
+        last = 0;
+        total = 0;
+        const auto decoded = SecureMessage::open(packet, key, {},
+            [&](std::size_t done, std::size_t count) {
+                check(done >= last && count > 0, "decryption progress not monotonic");
+                last = done;
+                total = count;
+                return true;
+            });
+        check(decoded.plaintext == data && last == total,
+              "decryption with progress changed message");
+        must_fail([&] {
+            (void)SecureMessage::seal(data, key, opts, {},
+                [](std::size_t done, std::size_t) { return done < 4096; });
+        }, "cancel encryption at checkpoint");
+        must_fail([&] {
+            (void)SecureMessage::open(packet, key, {},
+                [](std::size_t done, std::size_t) { return done < 4096; });
+        }, "cancel decryption at checkpoint");
+    }
+    std::cout << "PASS: progress reporting and cooperative cancellation in all mode families\n";
+}
+
 void test_iv_randomness_and_binary() {
     const auto key = secure_random(16);
     const auto data = sample(65536 + 15);
@@ -132,6 +171,7 @@ int main() {
         test_matrix();
         test_tamper();
         test_iv_randomness_and_binary();
+        test_progress_and_cancellation();
         std::cout << "PASS: HyroGramm secure message envelope tests\n";
         return 0;
     } catch (const std::exception& e) {

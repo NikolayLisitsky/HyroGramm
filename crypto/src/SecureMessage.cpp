@@ -122,7 +122,7 @@ Bytes remove_exact_padding(std::span<const std::uint8_t> padded,
 
 void require_message_length(std::size_t n) {
     if (n > SecureMessage::max_plaintext_size) {
-        throw std::length_error("Packet plaintext exceeds 16 MiB. Use chunked packets for files.");
+        throw std::length_error("Packet plaintext exceeds 51 MiB.");
     }
 }
 
@@ -131,7 +131,8 @@ void require_message_length(std::size_t n) {
 Bytes SecureMessage::seal(std::span<const std::uint8_t> plaintext,
                           std::span<const std::uint8_t> session_key,
                           MessageOptions options,
-                          std::span<const std::uint8_t> associated_data) {
+                          std::span<const std::uint8_t> associated_data,
+                          BlockProgress progress) {
     require_options(options);
     require_key_size(session_key.size());
     require_message_length(plaintext.size());
@@ -161,7 +162,7 @@ Bytes SecureMessage::seal(std::span<const std::uint8_t> plaintext,
                                                                : std::optional<INFO>(iv));
     const auto padding = make_padding(options.padding);
     const Bytes padded = padding->make_padding(plaintext);
-    const Bytes ciphertext = context.encrypt_aligned_blocks(padded);
+    const Bytes ciphertext = context.encrypt_aligned_blocks(padded, std::move(progress));
 
     Bytes packet;
     packet.reserve(header_size + ciphertext.size() + tag_size);
@@ -185,7 +186,8 @@ Bytes SecureMessage::seal(std::span<const std::uint8_t> plaintext,
 
 OpenedMessage SecureMessage::open(std::span<const std::uint8_t> packet,
                                   std::span<const std::uint8_t> session_key,
-                                  std::span<const std::uint8_t> associated_data) {
+                                  std::span<const std::uint8_t> associated_data,
+                                  BlockProgress progress) {
     require_key_size(session_key.size());
     if (associated_data.size() > 65536 || packet.size() < header_size + tag_size + block_size) {
         throw std::invalid_argument("Invalid authenticated packet size");
@@ -243,7 +245,7 @@ OpenedMessage SecureMessage::open(std::span<const std::uint8_t> packet,
                         options.mode == encryptionMethods::ECB ? std::nullopt
                                                                : std::optional<INFO>(Bytes(iv.begin(), iv.end())));
     const auto ciphertext = packet.subspan(header_size, static_cast<std::size_t>(cipher_len));
-    const auto padded = context.decrypt_aligned_blocks(ciphertext);
+    const auto padded = context.decrypt_aligned_blocks(ciphertext, std::move(progress));
     const auto plaintext = remove_exact_padding(padded, options.padding,
                                                 static_cast<std::size_t>(original_len));
     return {plaintext, options};

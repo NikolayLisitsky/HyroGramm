@@ -73,8 +73,10 @@ public:
     ModeProcessor(std::shared_ptr<SymmetricAlgorithm> algorithm,
                   encryptionMethods mode,
                   INFO_SPAN iv,
-                  const std::vector<INFO>& additional_parameters)
-        : algorithm_(std::move(algorithm)),
+                  const std::vector<INFO>& additional_parameters,
+                  BlockProgress progress = {})
+        : progress_(std::move(progress)),
+          algorithm_(std::move(algorithm)),
           mode_(mode),
           block_size_(algorithm_->get_block_size()),
           feedback_(iv.begin(), iv.end()),
@@ -136,6 +138,21 @@ private:
         }
     }
 
+    void checkpoint(std::size_t block, std::size_t total) const {
+        if (progress_ && (block % 4096 == 0 || block == total) && !progress_(block, total))
+            throw std::runtime_error("Operation cancelled");
+    }
+
+    template <typename Work>
+    void apply_blocks(std::size_t count, Work&& work) const {
+        if (!progress_) { parallel_for_blocks(count, work); return; }
+        for (std::size_t i = 0; i < count; ++i) {
+            checkpoint(i, count);
+            work(i);
+        }
+        checkpoint(count, count);
+    }
+
     INFO ecb(INFO_SPAN data, bool encrypting) const {
         const std::size_t block_count = data.size() / block_size_;
         std::vector<INFO> blocks(block_count);
@@ -144,7 +161,7 @@ private:
             const INFO_SPAN block(data.data() + i * block_size_, block_size_);
             blocks[i] = encrypting ? algorithm_->encrypt(block) : algorithm_->decrypt(block);
         };
-        parallel_for_blocks(block_count, work);
+        apply_blocks(block_count, work);
 
         INFO result(data.size());
         for (std::size_t i = 0; i < block_count; ++i) {
@@ -157,6 +174,7 @@ private:
     INFO cbc_encrypt(INFO_SPAN data) {
         INFO result(data.size());
         for (std::size_t offset = 0; offset < data.size(); offset += block_size_) {
+            checkpoint(offset / block_size_, data.size() / block_size_);
             const INFO_SPAN plain(data.data() + offset, block_size_);
             INFO mixed = bit_op::xor_vectors(plain, feedback_);
             INFO encrypted = algorithm_->encrypt(mixed);
@@ -164,6 +182,7 @@ private:
                       result.begin() + static_cast<std::ptrdiff_t>(offset));
             feedback_ = std::move(encrypted);
         }
+        checkpoint(data.size() / block_size_, data.size() / block_size_);
         return result;
     }
 
@@ -175,7 +194,7 @@ private:
             const INFO_SPAN block(data.data() + i * block_size_, block_size_);
             intermediate[i] = algorithm_->decrypt(block);
         };
-        parallel_for_blocks(block_count, work);
+        apply_blocks(block_count, work);
 
         INFO result(data.size());
         for (std::size_t i = 0; i < block_count; ++i) {
@@ -196,6 +215,7 @@ private:
     INFO pcbc_encrypt(INFO_SPAN data) {
         INFO result(data.size());
         for (std::size_t offset = 0; offset < data.size(); offset += block_size_) {
+            checkpoint(offset / block_size_, data.size() / block_size_);
             const INFO plain = slice(data, offset, block_size_);
             INFO mixed = bit_op::xor_vectors(plain, feedback_);
             INFO cipher = algorithm_->encrypt(mixed);
@@ -203,12 +223,14 @@ private:
                       result.begin() + static_cast<std::ptrdiff_t>(offset));
             feedback_ = bit_op::xor_vectors(plain, cipher);
         }
+        checkpoint(data.size() / block_size_, data.size() / block_size_);
         return result;
     }
 
     INFO pcbc_decrypt(INFO_SPAN data) {
         INFO result(data.size());
         for (std::size_t offset = 0; offset < data.size(); offset += block_size_) {
+            checkpoint(offset / block_size_, data.size() / block_size_);
             const INFO cipher = slice(data, offset, block_size_);
             INFO decoded = algorithm_->decrypt(cipher);
             INFO plain = bit_op::xor_vectors(decoded, feedback_);
@@ -216,12 +238,14 @@ private:
                       result.begin() + static_cast<std::ptrdiff_t>(offset));
             feedback_ = bit_op::xor_vectors(plain, cipher);
         }
+        checkpoint(data.size() / block_size_, data.size() / block_size_);
         return result;
     }
 
     INFO cfb_encrypt(INFO_SPAN data) {
         INFO result(data.size());
         for (std::size_t offset = 0; offset < data.size(); offset += block_size_) {
+            checkpoint(offset / block_size_, data.size() / block_size_);
             INFO stream = algorithm_->encrypt(feedback_);
             const INFO_SPAN plain(data.data() + offset, block_size_);
             INFO cipher = bit_op::xor_vectors(plain, stream);
@@ -229,12 +253,14 @@ private:
                       result.begin() + static_cast<std::ptrdiff_t>(offset));
             feedback_ = std::move(cipher);
         }
+        checkpoint(data.size() / block_size_, data.size() / block_size_);
         return result;
     }
 
     INFO cfb_decrypt(INFO_SPAN data) {
         INFO result(data.size());
         for (std::size_t offset = 0; offset < data.size(); offset += block_size_) {
+            checkpoint(offset / block_size_, data.size() / block_size_);
             const INFO cipher = slice(data, offset, block_size_);
             INFO stream = algorithm_->encrypt(feedback_);
             INFO plain = bit_op::xor_vectors(cipher, stream);
@@ -242,18 +268,21 @@ private:
                       result.begin() + static_cast<std::ptrdiff_t>(offset));
             feedback_ = cipher;
         }
+        checkpoint(data.size() / block_size_, data.size() / block_size_);
         return result;
     }
 
     INFO ofb(INFO_SPAN data) {
         INFO result(data.size());
         for (std::size_t offset = 0; offset < data.size(); offset += block_size_) {
+            checkpoint(offset / block_size_, data.size() / block_size_);
             feedback_ = algorithm_->encrypt(feedback_);
             const INFO_SPAN block(data.data() + offset, block_size_);
             INFO transformed = bit_op::xor_vectors(block, feedback_);
             std::copy(transformed.begin(), transformed.end(),
                       result.begin() + static_cast<std::ptrdiff_t>(offset));
         }
+        checkpoint(data.size() / block_size_, data.size() / block_size_);
         return result;
     }
 
@@ -270,7 +299,7 @@ private:
                 result[offset + j] = static_cast<BYTE>(data[offset + j] ^ stream[j]);
             }
         };
-        parallel_for_blocks(block_count, work);
+        apply_blocks(block_count, work);
         block_index_ += block_count;
         return result;
     }
@@ -278,6 +307,7 @@ private:
     INFO random_delta(INFO_SPAN data) {
         INFO result(data.size());
         for (std::size_t offset = 0; offset < data.size(); offset += block_size_) {
+            checkpoint(offset / block_size_, data.size() / block_size_);
             const INFO stream = algorithm_->encrypt(random_state_);
             const INFO_SPAN block(data.data() + offset, block_size_);
             INFO transformed = bit_op::xor_vectors(block, stream);
@@ -285,9 +315,11 @@ private:
                       result.begin() + static_cast<std::ptrdiff_t>(offset));
             bit_op::add_bytes_in_place(random_state_, delta_);
         }
+        checkpoint(data.size() / block_size_, data.size() / block_size_);
         return result;
     }
 
+    BlockProgress progress_;
     std::shared_ptr<SymmetricAlgorithm> algorithm_;
     encryptionMethods mode_;
     std::size_t block_size_;
@@ -484,19 +516,19 @@ INFO SymmetricEncryptingContext::decrypt_sync(INFO_SPAN data) const {
     return padding->remove_padding(padded);
 }
 
-INFO SymmetricEncryptingContext::encrypt_aligned_blocks(INFO_SPAN data) const {
+INFO SymmetricEncryptingContext::encrypt_aligned_blocks(INFO_SPAN data, BlockProgress progress) const {
     if (data.empty() || data.size() % block_size_ != 0) {
         throw std::invalid_argument("Expected non-empty aligned plaintext blocks");
     }
-    ModeProcessor processor(algorithm_, encryption_mode_, iv_, additional_parameters_);
+    ModeProcessor processor(algorithm_, encryption_mode_, iv_, additional_parameters_, std::move(progress));
     return processor.encrypt(data);
 }
 
-INFO SymmetricEncryptingContext::decrypt_aligned_blocks(INFO_SPAN data) const {
+INFO SymmetricEncryptingContext::decrypt_aligned_blocks(INFO_SPAN data, BlockProgress progress) const {
     if (data.empty() || data.size() % block_size_ != 0) {
         throw std::invalid_argument("Expected non-empty aligned ciphertext blocks");
     }
-    ModeProcessor processor(algorithm_, encryption_mode_, iv_, additional_parameters_);
+    ModeProcessor processor(algorithm_, encryption_mode_, iv_, additional_parameters_, std::move(progress));
     return processor.decrypt(data);
 }
 
