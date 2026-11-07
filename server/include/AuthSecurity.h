@@ -9,7 +9,7 @@ namespace hyro::server {
 bool isValidLogin(const QString& login);
 bool isValidPassword(const QString& password);
 
-// sodium_init() must succeed once before any of these operations are called.
+// Uses the project's PBKDF2-HMAC-SHA256; no external encryption library.
 QByteArray makePasswordHash(const QString& password);
 bool verifyPassword(const QString& password, const QByteArray& encodedHash);
 

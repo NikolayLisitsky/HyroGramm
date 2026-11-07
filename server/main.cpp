@@ -28,7 +28,6 @@
 #include <QTcpServer>
 #include <QDebug>
 
-#include <sodium.h>
 
 #include <stdexcept>
 #include <memory>
@@ -111,10 +110,6 @@ QString environmentOr(const char* name, const char* fallback) {
 int main(int argc, char* argv[]) {
     QCoreApplication app(argc, argv);
 
-    if (sodium_init() < 0) {
-        qCritical() << "libsodium could not be initialized";
-        return 1;
-    }
     if (!QSqlDatabase::isDriverAvailable(QStringLiteral("QPSQL"))) {
         qCritical() << "Qt QPSQL driver missing. Available drivers:" << QSqlDatabase::drivers();
         return 1;
@@ -204,12 +199,12 @@ int main(int argc, char* argv[]) {
     }
 #endif
 
-    // Always spend an Argon2id verification on an unknown login to reduce account enumeration via timing.
+    // Always spend the same PBKDF2 verification on an unknown login to reduce account enumeration via timing.
     const QByteArray dummyHash = hyro::server::makePasswordHash(QStringLiteral("dummy-password-for-timing"));
     QHttpServer http;
     http.route("/health", []() {
         return QJsonObject{{"service", "HyroGrammServer"}, {"status", "ok"},
-                           {"version", "0.6.1"}};
+                           {"version", "0.6.2"}};
     });
 
     http.route("/api/auth/register", QHttpServerRequest::Method::Post,

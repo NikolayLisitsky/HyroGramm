@@ -1,3 +1,5 @@
+> **Исторический документ:** начиная с этапа 12.3, libsodium и Argon2id удалены. См. `docs/24_stage12_3_no_external_crypto.md`.
+
 # Stage 11 — encrypted file and image attachments
 
 The patch extends the established Qt text messenger without changing the message

@@ -118,6 +118,41 @@ Sha256Digest hmac_sha256(std::span<const std::uint8_t> key,
     return result;
 }
 
+void secure_erase(void* data, std::size_t size) noexcept {
+    volatile auto* bytes = static_cast<volatile std::uint8_t*>(data);
+    while (size-- != 0) *bytes++ = 0;
+}
+
+Bytes pbkdf2_hmac_sha256(std::span<const std::uint8_t> password,
+                         std::span<const std::uint8_t> salt,
+                         std::uint32_t iterations,
+                         std::size_t output_size) {
+    if (iterations == 0 || output_size == 0 || output_size > 1024)
+        throw std::invalid_argument("Invalid PBKDF2 parameters");
+    constexpr std::size_t digest_size = 32;
+    Bytes derived;
+    derived.reserve(output_size);
+    Bytes input(salt.begin(), salt.end());
+    input.resize(salt.size() + 4);
+    for (std::uint64_t block = 1; derived.size() < output_size; ++block) {
+        if (block > 0xffffffffULL) throw std::length_error("PBKDF2 output too long");
+        for (unsigned i = 0; i < 4; ++i)
+            input[salt.size() + i] = static_cast<std::uint8_t>(block >> (24 - 8 * i));
+        auto u = hmac_sha256(password, input);
+        auto t = u;
+        for (std::uint32_t i = 1; i < iterations; ++i) {
+            u = hmac_sha256(password, u);
+            for (std::size_t j = 0; j < digest_size; ++j) t[j] ^= u[j];
+        }
+        const auto count = std::min(output_size - derived.size(), digest_size);
+        derived.insert(derived.end(), t.begin(), t.begin() + static_cast<std::ptrdiff_t>(count));
+        secure_erase(u.data(), u.size());
+        secure_erase(t.data(), t.size());
+    }
+    secure_erase(input.data(), input.size());
+    return derived;
+}
+
 Bytes hkdf_sha256(std::span<const std::uint8_t> ikm,
                   std::span<const std::uint8_t> salt,
                   std::span<const std::uint8_t> info,

@@ -1,3 +1,5 @@
+> **Исторический документ:** начиная с этапа 12.3, libsodium и Argon2id удалены. См. `docs/24_stage12_3_no_external_crypto.md`.
+
 # Stage 12 — Background attachment processing, progress and cancellation
 
 ## UI and worker model

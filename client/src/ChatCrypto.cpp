@@ -1,6 +1,5 @@
 #include "ChatCrypto.h"
 
-#include <QCryptographicHash>
 #include <QUuid>
 
 #include <algorithm>
@@ -97,8 +96,10 @@ void ChatCrypto::finishExchange(const QString& peerHex, const QByteArray& keyCon
     std::fill(sessionKey_.begin(), sessionKey_.end(), 0);
     sessionKey_ = std::move(derived);
     context_ = keyContext;
+    const auto fingerprint = crypto::sha256(peer);
     peerFingerprint_ = QString::fromLatin1(
-        QCryptographicHash::hash(pub, QCryptographicHash::Sha256).toHex());
+        QByteArray(reinterpret_cast<const char*>(fingerprint.data()),
+                   qsizetype(fingerprint.size())).toHex());
 }
 
 QByteArray ChatCrypto::sealText(const QString& text, const RoomOptions& options) const {

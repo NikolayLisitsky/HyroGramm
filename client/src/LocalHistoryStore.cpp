@@ -11,7 +11,12 @@
 #include <QStandardPaths>
 #include <QUuid>
 
-#include <sodium.h>
+#include "KeyDerivation.h"
+#include "SecureMessage.h"
+#include "SecureRandom.h"
+
+#include <cstdint>
+#include <exception>
 
 #include <algorithm>
 #include <cstring>
@@ -19,7 +24,23 @@
 
 namespace hyro::client {
 namespace {
-constexpr char kVerifier[] = "HyroGramm local-history verifier v1";
+constexpr char kVerifier[] = "HyroGramm local-history verifier v2";
+constexpr std::uint32_t kLocalKdfIterations = 150000;
+constexpr qsizetype kSaltSize = 16;
+constexpr char kLocalDomain[] = "HyroGramm/local-sqlite/v2";
+
+std::span<const std::uint8_t> view(const QByteArray& data) {
+    return {reinterpret_cast<const std::uint8_t*>(data.constData()),
+            static_cast<std::size_t>(data.size())};
+}
+
+QByteArray toQt(const crypto::Bytes& data) {
+    return QByteArray(reinterpret_cast<const char*>(data.data()), qsizetype(data.size()));
+}
+
+const crypto::MessageOptions kLocalOptions = {
+    crypto::CipherId::Camellia, encryptionMethods::CTR, paddingMethods::PKCS7
+};
 constexpr int kMaxBody = int(AttachmentCodec::maxFileBytes + 4096);
 
 bool fail(QString* error, const QString& description) {
@@ -86,7 +107,7 @@ void LocalHistoryStore::close() {
         QSqlDatabase::removeDatabase(connectionName_);
         connectionName_.clear();
     }
-    sodium_memzero(key_.data(), key_.size());
+    crypto::secure_erase(key_.data(), key_.size());
     keyReady_ = false;
     accountId_.clear();
     databasePath_.clear();
@@ -94,36 +115,37 @@ void LocalHistoryStore::close() {
 
 QByteArray LocalHistoryStore::encrypt(const QByteArray& plaintext) const {
     if (!isOpen() || plaintext.isEmpty() || plaintext.size() > kMaxBody) return {};
-    QByteArray sealed(int(crypto_secretbox_NONCEBYTES + crypto_secretbox_MACBYTES) + plaintext.size(),
-                      Qt::Uninitialized);
-    auto* nonce = reinterpret_cast<unsigned char*>(sealed.data());
-    randombytes_buf(nonce, crypto_secretbox_NONCEBYTES);
-    auto* cipher = nonce + crypto_secretbox_NONCEBYTES;
-    if (crypto_secretbox_easy(cipher,
-                              reinterpret_cast<const unsigned char*>(plaintext.constData()),
-                              static_cast<unsigned long long>(plaintext.size()), nonce,
-                              key_.data()) != 0) return {};
-    return sealed;
+    try {
+        const QByteArray aad(kLocalDomain);
+        return toQt(crypto::SecureMessage::seal(view(plaintext), key_,
+                                                 kLocalOptions, view(aad)));
+    } catch (const std::exception&) {
+        return {};
+    }
 }
 
 bool LocalHistoryStore::decrypt(const QByteArray& ciphertext, QByteArray* plaintext) const {
     if (!isOpen() || !plaintext ||
-        ciphertext.size() < int(crypto_secretbox_NONCEBYTES + crypto_secretbox_MACBYTES) ||
-        ciphertext.size() > kMaxBody + int(crypto_secretbox_NONCEBYTES + crypto_secretbox_MACBYTES))
+        ciphertext.size() < qsizetype(crypto::SecureMessage::header_size +
+                                     crypto::SecureMessage::tag_size + 16) ||
+        ciphertext.size() > kMaxBody + qsizetype(crypto::SecureMessage::header_size +
+                                                 crypto::SecureMessage::tag_size + 16))
         return false;
-    const auto* nonce = reinterpret_cast<const unsigned char*>(ciphertext.constData());
-    const auto* cipher = nonce + crypto_secretbox_NONCEBYTES;
-    const int plainSize = ciphertext.size() - int(crypto_secretbox_NONCEBYTES + crypto_secretbox_MACBYTES);
-    QByteArray result(plainSize, Qt::Uninitialized);
-    if (crypto_secretbox_open_easy(
-            reinterpret_cast<unsigned char*>(result.data()), cipher,
-            static_cast<unsigned long long>(plainSize + crypto_secretbox_MACBYTES),
-            nonce, key_.data()) != 0) {
-        sodium_memzero(result.data(), static_cast<size_t>(result.size()));
+    try {
+        const QByteArray aad(kLocalDomain);
+        auto opened = crypto::SecureMessage::open(view(ciphertext), key_, view(aad));
+        if (opened.options.cipher != kLocalOptions.cipher ||
+            opened.options.mode != kLocalOptions.mode ||
+            opened.options.padding != kLocalOptions.padding) {
+            crypto::secure_erase(opened.plaintext.data(), opened.plaintext.size());
+            return false;
+        }
+        *plaintext = toQt(opened.plaintext);
+        crypto::secure_erase(opened.plaintext.data(), opened.plaintext.size());
+        return true;
+    } catch (const std::exception&) {
         return false;
     }
-    *plaintext = std::move(result);
-    return true;
 }
 
 bool LocalHistoryStore::initializeKey(const QString& password, QString* error) {
@@ -140,22 +162,28 @@ bool LocalHistoryStore::initializeKey(const QString& password, QString* error) {
         }
     }
     const bool fresh = salt.isEmpty() && verifier.isEmpty();
-    if (!fresh && (salt.size() != crypto_pwhash_SALTBYTES || verifier.isEmpty()))
+    if (!fresh && (salt.size() != kSaltSize || verifier.isEmpty()))
         return fail(error, QStringLiteral("Повреждены параметры шифрования локальной истории."));
     if (fresh) {
-        salt.resize(crypto_pwhash_SALTBYTES);
-        randombytes_buf(salt.data(), static_cast<size_t>(salt.size()));
+        try {
+            const auto random = crypto::secure_random(kSaltSize);
+            salt = toQt(random);
+        } catch (const std::exception&) {
+            return fail(error, QStringLiteral("Не удалось получить случайную соль."));
+        }
     }
 
     QByteArray utf8 = password.toUtf8();
-    const int result = crypto_pwhash(
-        key_.data(), key_.size(), utf8.constData(),
-        static_cast<unsigned long long>(utf8.size()),
-        reinterpret_cast<const unsigned char*>(salt.constData()),
-        crypto_pwhash_OPSLIMIT_INTERACTIVE, crypto_pwhash_MEMLIMIT_INTERACTIVE,
-        crypto_pwhash_ALG_ARGON2ID13);
-    sodium_memzero(utf8.data(), static_cast<size_t>(utf8.size()));
-    if (result != 0) return fail(error, QStringLiteral("Недостаточно памяти для Argon2id."));
+    try {
+        auto derived = crypto::pbkdf2_hmac_sha256(view(utf8), view(salt),
+                                                   kLocalKdfIterations, key_.size());
+        std::copy(derived.begin(), derived.end(), key_.begin());
+        crypto::secure_erase(derived.data(), derived.size());
+    } catch (const std::exception&) {
+        crypto::secure_erase(utf8.data(), static_cast<std::size_t>(utf8.size()));
+        return fail(error, QStringLiteral("Не удалось вывести ключ локальной истории."));
+    }
+    crypto::secure_erase(utf8.data(), static_cast<std::size_t>(utf8.size()));
     keyReady_ = true;
 
     if (fresh) {
@@ -181,9 +209,11 @@ bool LocalHistoryStore::initializeKey(const QString& password, QString* error) {
         if (!database_.commit()) return fail(error, database_.lastError().text());
     } else {
         QByteArray verified;
-        if (!decrypt(verifier, &verified) || verified != QByteArray(kVerifier))
+        if (!decrypt(verifier, &verified) || verified != QByteArray(kVerifier)) {
+            crypto::secure_erase(verified.data(), static_cast<std::size_t>(verified.size()));
             return fail(error, QStringLiteral("Не удалось открыть историю: неправильный пароль или повреждена база."));
-        sodium_memzero(verified.data(), static_cast<size_t>(verified.size()));
+        }
+        crypto::secure_erase(verified.data(), static_cast<std::size_t>(verified.size()));
     }
     return true;
 }
@@ -194,7 +224,6 @@ bool LocalHistoryStore::openAccount(const QString& accountId, const QString& pas
     if (error) error->clear();
     if (!validId(accountId) || password.isEmpty())
         return fail(error, QStringLiteral("Некорректный аккаунт или пустой пароль."));
-    if (sodium_init() < 0) return fail(error, QStringLiteral("Не удалось инициализировать libsodium."));
 
     const QString directory = baseDirectory.isEmpty()
         ? QStandardPaths::writableLocation(QStandardPaths::AppLocalDataLocation)

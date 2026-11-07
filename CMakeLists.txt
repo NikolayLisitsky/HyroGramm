@@ -1,5 +1,5 @@
 cmake_minimum_required(VERSION 3.24)
-project(HyroGramm VERSION 0.6.1 LANGUAGES CXX)
+project(HyroGramm VERSION 0.6.2 LANGUAGES CXX)
 
 set(CMAKE_CXX_STANDARD 20)
 set(CMAKE_CXX_STANDARD_REQUIRED ON)
@@ -37,6 +37,10 @@ endif()
 if(HYROGRAMM_BUILD_TESTS)
     include(CTest)
     if(BUILD_TESTING)
+        add_executable(hyro_password_kdf_tests tests/password_kdf_tests.cpp)
+        target_link_libraries(hyro_password_kdf_tests PRIVATE HyroCrypto)
+        add_test(NAME HyroPasswordKdfTest COMMAND hyro_password_kdf_tests)
+
         add_executable(hyro_crypto_tests tests/crypto_smoke.cpp)
         target_link_libraries(hyro_crypto_tests PRIVATE HyroCrypto)
         add_test(NAME HyroCryptoSmokeTest COMMAND hyro_crypto_tests)
@@ -79,9 +83,6 @@ endif()
 if(HYROGRAMM_BUILD_APPS)
     find_package(Qt6 6.8 QUIET COMPONENTS Core Network Widgets HttpServer WebSockets Sql Concurrent)
     if(Qt6_FOUND AND TARGET Qt6::HttpServer AND TARGET Qt6::Widgets)
-        # Only the server/auth layer uses libsodium (Argon2id for password storage).
-        find_path(SODIUM_INCLUDE_DIR NAMES sodium.h REQUIRED)
-        find_library(SODIUM_LIBRARY NAMES sodium libsodium REQUIRED)
         if(HYROGRAMM_ENABLE_RABBITMQ)
             find_package(amqpcpp CONFIG REQUIRED)
         endif()
@@ -97,9 +98,9 @@ if(HYROGRAMM_BUILD_APPS)
             target_compile_definitions(HyroGrammServer PRIVATE HYROGRAMM_ENABLE_RABBITMQ=1 NOMINMAX)
             target_link_libraries(HyroGrammServer PRIVATE amqpcpp)
         endif()
-        target_include_directories(HyroGrammServer PRIVATE server/include ${SODIUM_INCLUDE_DIR})
+        target_include_directories(HyroGrammServer PRIVATE server/include)
         target_link_libraries(HyroGrammServer PRIVATE
-            Qt6::Core Qt6::Network Qt6::HttpServer Qt6::Sql HyroCrypto ${SODIUM_LIBRARY})
+            Qt6::Core Qt6::Network Qt6::HttpServer Qt6::Sql HyroCrypto)
         configure_file(server/sql/001_auth.sql "${CMAKE_CURRENT_BINARY_DIR}/001_auth.sql" COPYONLY)
         configure_file(server/sql/002_contacts.sql "${CMAKE_CURRENT_BINARY_DIR}/002_contacts.sql" COPYONLY)
         configure_file(server/sql/003_rooms.sql "${CMAKE_CURRENT_BINARY_DIR}/003_rooms.sql" COPYONLY)
@@ -107,8 +108,8 @@ if(HYROGRAMM_BUILD_APPS)
             add_executable(hyro_auth_security_tests
                 server/tests/auth_security_tests.cpp
                 server/src/AuthSecurity.cpp)
-            target_include_directories(hyro_auth_security_tests PRIVATE server/include ${SODIUM_INCLUDE_DIR})
-            target_link_libraries(hyro_auth_security_tests PRIVATE Qt6::Core ${SODIUM_LIBRARY})
+            target_include_directories(hyro_auth_security_tests PRIVATE server/include)
+            target_link_libraries(hyro_auth_security_tests PRIVATE Qt6::Core HyroCrypto)
             add_test(NAME HyroAuthSecurityTest COMMAND hyro_auth_security_tests)
 
             add_executable(hyro_contact_rules_tests server/tests/contact_rules_tests.cpp)
@@ -137,9 +138,8 @@ if(HYROGRAMM_BUILD_APPS)
             client/src/MainWindow.cpp)
         target_include_directories(HyroGrammClient PRIVATE client/include)
         target_compile_definitions(HyroGrammClient PRIVATE NOMINMAX)
-        target_include_directories(HyroGrammClient PRIVATE ${SODIUM_INCLUDE_DIR})
         target_link_libraries(HyroGrammClient PRIVATE
-            Qt6::Core Qt6::Widgets Qt6::Network Qt6::Sql Qt6::Concurrent HyroCrypto ${SODIUM_LIBRARY})
+            Qt6::Core Qt6::Widgets Qt6::Network Qt6::Sql Qt6::Concurrent HyroCrypto)
 
         if(HYROGRAMM_BUILD_TESTS AND BUILD_TESTING)
             add_executable(hyro_chat_crypto_tests
@@ -155,9 +155,9 @@ if(HYROGRAMM_BUILD_APPS)
                 client/src/LocalHistoryStore.cpp
                 client/src/AttachmentCodec.cpp)
             target_include_directories(hyro_local_history_tests PRIVATE
-                client/include ${SODIUM_INCLUDE_DIR})
+                client/include)
             target_link_libraries(hyro_local_history_tests PRIVATE
-                Qt6::Core Qt6::Sql ${SODIUM_LIBRARY})
+                Qt6::Core Qt6::Sql HyroCrypto)
             add_test(NAME HyroLocalHistoryTest COMMAND hyro_local_history_tests)
 
             add_executable(hyro_attachment_tests
@@ -165,9 +165,9 @@ if(HYROGRAMM_BUILD_APPS)
                 client/src/AttachmentCodec.cpp
                 client/src/ChatCrypto.cpp
                 client/src/LocalHistoryStore.cpp)
-            target_include_directories(hyro_attachment_tests PRIVATE client/include ${SODIUM_INCLUDE_DIR})
+            target_include_directories(hyro_attachment_tests PRIVATE client/include)
             target_link_libraries(hyro_attachment_tests PRIVATE
-                Qt6::Core Qt6::Sql HyroCrypto ${SODIUM_LIBRARY})
+                Qt6::Core Qt6::Sql HyroCrypto)
             add_test(NAME HyroAttachmentTest COMMAND hyro_attachment_tests)
         endif()
     else()

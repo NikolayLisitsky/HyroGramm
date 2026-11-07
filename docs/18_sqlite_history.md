@@ -4,8 +4,8 @@
 
 - The Qt client saves text messages for the authenticated account and room in a local SQLite file.
 - The database filename is derived from the server-side numeric account ID (`history_<id>.sqlite`), under `QStandardPaths::AppLocalDataLocation`.
-- Each row's message content (author, text, time, outgoing flag, room and packet IDs) is encrypted and authenticated with libsodium `crypto_secretbox_easy` (XSalsa20-Poly1305; random 24-byte nonce). Room ID and message ID remain unencrypted SQL index fields to support lookups and deduplication.
-- A 256-bit encryption key is derived from the *account password* with libsodium Argon2id (`crypto_pwhash_ALG_ARGON2ID13`, interactive cost, independent random per-account DB salt). Neither the account password nor the derived key is written to SQLite.
+- Each row's message content (author, text, time, outgoing flag, room and packet IDs) is encrypted and authenticated with the project’s own `SecureMessage` using Camellia-CTR + HMAC-SHA256, random salt and nonce per record. Room ID and message ID remain unencrypted SQL index fields to support lookups and deduplication.
+- A 256-bit encryption key is derived from the *account password* with the project’s own PBKDF2-HMAC-SHA256 (150000 iterations, independent 16-byte random per-account DB salt). Neither the account password nor the derived key is written to SQLite.
 - Opening an existing local history file with a wrong password or damaged verifier fails closed; the app does not silently replace the file.
 - Messages are restored after logging back into the same account with the same password, including after closing and reopening the program.
 - Incoming messages are saved **before** RabbitMQ ACK. A repeated packet ID is checked against the existing encrypted local message and is not duplicated in the UI.
@@ -23,7 +23,7 @@
 
 ## Build
 
-MSYS2 UCRT64 prerequisite libraries already used by the server: `libsodium`, `Qt6::Sql` (including the QSQLITE driver). On Windows, use the MSYS2 UCRT64 terminal or PowerShell with `C:\msys64\ucrt64\bin` at the front of PATH.
+MSYS2 UCRT64 prerequisite libraries already used by the server: `Qt6::Sql` (including the QSQLITE driver). On Windows, use the MSYS2 UCRT64 terminal or PowerShell with `C:\msys64\ucrt64\bin` at the front of PATH.
 
 ```powershell
 cd C:\HyroGramm
@@ -33,7 +33,7 @@ cmake --build build --parallel
 ctest --test-dir build --output-on-failure
 ```
 
-CTest includes `HyroLocalHistoryTest` (correct/wrong password, restart persistence, message dedup, account/room separation, no plaintext in SQLite). This increases the expected total Qt-enabled tests from 10 to 11.
+CTest includes `HyroLocalHistoryTest` (correct/wrong password, restart persistence, message dedup, account/room separation, no plaintext in SQLite). New Stage 12.3 expected Qt-enabled tests: 13, including `HyroPasswordKdfTest`.
 
 ## UI acceptance test
 

@@ -1,6 +1,5 @@
 #include "AuthSecurity.h"
 
-#include <sodium.h>
 #include <QCoreApplication>
 
 #include <cstdlib>
@@ -12,7 +11,6 @@
 
 int main(int argc, char** argv) {
     QCoreApplication app(argc, argv);
-    CHECK(sodium_init() >= 0);
     using namespace hyro::server;
 
     CHECK(isValidLogin("alice_123"));
@@ -23,10 +21,12 @@ int main(int argc, char** argv) {
     CHECK(!isValidPassword("1234567"));
 
     const QByteArray hash = makePasswordHash("strong-password-123");
-    CHECK(hash.startsWith("$argon2id$"));
+    CHECK(hash.startsWith("$hyro-pbkdf2-sha256$v1$150000$"));
     CHECK(!hash.contains("strong-password-123"));
     CHECK(verifyPassword("strong-password-123", hash));
     CHECK(!verifyPassword("incorrect-password", hash));
+    CHECK(!verifyPassword("strong-password-123", QByteArray("$argon2id$old$hash")));
+    CHECK(!verifyPassword("strong-password-123", hash + "!"));
 
     const QByteArray tokenA = newSessionToken();
     const QByteArray tokenB = newSessionToken();
@@ -37,5 +37,5 @@ int main(int argc, char** argv) {
     CHECK(sessionTokenDigest("invalid").isEmpty());
     CHECK(sessionTokenDigest(QByteArray(64, 'z')).isEmpty());
 
-    std::cout << "Login validation, Argon2id, verification and session tokens: PASS\n";
+    std::cout << "Login validation, project PBKDF2, verification and session tokens: PASS\n";
 }

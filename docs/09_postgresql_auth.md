@@ -3,7 +3,7 @@
 ## Design
 
 Server uses the Qt HTTP Server and Qt SQL (QPSQL driver). Central PostgreSQL stores
-only registered accounts, their **Argon2id hashes**, and hashed short-lived login
+only registered accounts, their **PBKDF2-HMAC-SHA256 hashes**, and hashed short-lived login
 session tokens. No message plaintext, message ciphertext, private DH material,
 password plaintext, or symmetric keys are written to the database.
 
@@ -15,7 +15,7 @@ schema migration engine and does not alter existing incompatible tables.
 `users` fields:
 - `id`: server-assigned integer primary key
 - `login`: unique lowercase ASCII identifier, 3–32 chars
-- `password_hash`: libsodium `crypto_pwhash_str` output (Argon2id + salt + params)
+- `password_hash`: собственный PBKDF2-HMAC-SHA256 (`$hyro-pbkdf2-sha256$v1$150000$<salt-hex>$<hash-hex>`, соль 16 байт)
 - `created_at`: UTC-aware creation timestamp
 
 `auth_sessions` fields:
@@ -34,7 +34,6 @@ Run in **MSYS2 UCRT64** terminal:
 pacman -S --needed mingw-w64-ucrt-x86_64-qt6-base \
   mingw-w64-ucrt-x86_64-qt6-httpserver \
   mingw-w64-ucrt-x86_64-qt6-websockets \
-  mingw-w64-ucrt-x86_64-libsodium
 ```
 
 The Qt SQL QPSQL driver must be available at runtime. You can inspect the
@@ -134,6 +133,6 @@ internet exposure:
 - TLS for client–server links (even if the server is behind a reverse proxy);
 - per-account and per-source login throttling and abuse controls;
 - auditing, database backups, monitoring, secrets management, and migration tooling;
-- proper concurrency: Argon2id verification blocks Qt's event loop at present;
+- proper concurrency: PBKDF2 verification blocks Qt's event loop at present;
 - token handling in the GUI (non-loggable, protected memory, logout everywhere);
 - tests using an isolated test PostgreSQL instance, and access control for contacts/chat rooms.
