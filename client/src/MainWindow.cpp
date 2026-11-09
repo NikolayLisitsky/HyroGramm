@@ -16,6 +16,7 @@
 #include <QHBoxLayout>
 #include <QJsonArray>
 #include <QJsonDocument>
+#include <QKeyEvent>
 #include <QLabel>
 #include <QLineEdit>
 #include <QLocale>
@@ -43,10 +44,39 @@
 #include <algorithm>
 #include <cmath>
 #include <exception>
+#include <functional>
 #include <utility>
 
 namespace hyro::client {
 namespace {
+class ChatComposer final : public QTextEdit {
+public:
+    explicit ChatComposer(QWidget* parent = nullptr) : QTextEdit(parent) {}
+
+    void setSendHandler(std::function<void()> handler) {
+        sendHandler_ = std::move(handler);
+    }
+
+protected:
+    void keyPressEvent(QKeyEvent* event) override {
+        const bool enter = event->key() == Qt::Key_Return || event->key() == Qt::Key_Enter;
+        const auto modifiers = event->modifiers();
+        const bool plainEnter = !(modifiers & (Qt::ShiftModifier | Qt::ControlModifier |
+                                               Qt::AltModifier | Qt::MetaModifier));
+
+        if (enter && plainEnter) {
+            event->accept();
+            if (!event->isAutoRepeat() && sendHandler_) sendHandler_();
+            return;
+        }
+
+        QTextEdit::keyPressEvent(event);
+    }
+
+private:
+    std::function<void()> sendHandler_;
+};
+
 QString idFrom(const QJsonObject& o, const char* key) {
     return o.value(QLatin1String(key)).toString();
 }
@@ -277,19 +307,21 @@ void MainWindow::buildUi() {
     chat_->setOpenLinks(false);
     connect(chat_, &QTextBrowser::anchorClicked, this, &MainWindow::saveAttachmentFromChat);
     rightLayout->addWidget(chat_, 1);
-    compose_ = new QTextEdit;
+    auto* composer = new ChatComposer;
+    compose_ = composer;
     compose_->setPlaceholderText(QStringLiteral("Введите сообщение…"));
+    compose_->setToolTip(QStringLiteral("Enter — отправить; Shift+Enter — новая строка"));
     compose_->setMaximumHeight(100);
     auto* composeRow = new QHBoxLayout;
     sendButton_ = new QPushButton(QStringLiteral("Отправить"));
     attachButton_ = new QPushButton(QStringLiteral("📎 Файл"));
-    attachButton_->setToolTip(QStringLiteral("Прикрепить файл до 50 МиБ; отправка только по кнопке «Отправить»"));
+    attachButton_->setToolTip(QStringLiteral("Прикрепить файл до 50 МиБ; отправка по Enter или кнопке «Отправить»"));
     composeRow->addWidget(attachButton_);
     composeRow->addWidget(compose_, 1);
     composeRow->addWidget(sendButton_);
 
     // The file picker stages an attachment only. No network or encryption work
-    // starts until the user explicitly presses the regular Send button.
+    // starts until the user presses Send or Enter.
     selectedFileBar_ = new QWidget;
     auto* selectedFileLayout = new QHBoxLayout(selectedFileBar_);
     selectedFileLayout->setContentsMargins(10, 4, 10, 4);
@@ -339,6 +371,9 @@ void MainWindow::buildUi() {
     connect(cancelReceiveButton_, &QPushButton::clicked, this, &MainWindow::cancelInboundTransfer);
     connect(discardReceiveButton_, &QPushButton::clicked, this, &MainWindow::discardInboundTransfer);
     connect(sendButton_, &QPushButton::clicked, this, &MainWindow::sendMessage);
+    composer->setSendHandler([this] {
+        if (sendButton_->isEnabled()) sendButton_->click();
+    });
     connect(attachButton_, &QPushButton::clicked, this, &MainWindow::attachFile);
     connect(removeFileButton_, &QPushButton::clicked, this, &MainWindow::clearStagedAttachment);
     splitter->addWidget(right);
@@ -1390,14 +1425,14 @@ void MainWindow::attachFile() {
     stagedAttachmentPath_ = info.absoluteFilePath();
     stagedAttachmentSize_ = info.size();
     stagedAttachmentModified_ = info.lastModified();
-    selectedFileLabel_->setText(QStringLiteral("📎 %1 · %2 — нажмите «Отправить»")
+    selectedFileLabel_->setText(QStringLiteral("📎 %1 · %2 — нажмите Enter или «Отправить»")
         .arg(info.fileName(), QLocale().formattedDataSize(info.size(), 1, QLocale::DataSizeIecFormat)));
     selectedFileLabel_->setToolTip(stagedAttachmentPath_);
     selectedFileBar_->show();
     // Keep text editable: it is sent together with the file in one encrypted
-    // packet when the user presses the regular Send button.
+    // packet when the user presses Send or Enter.
     compose_->setEnabled(true);
-    notice(QStringLiteral("Файл прикреплён. Можно добавить подпись; отправка только по «Отправить»."));
+    notice(QStringLiteral("Файл прикреплён. Можно добавить подпись; отправка по Enter или «Отправить»."));
 }
 
 void MainWindow::updateSendingUi(bool active) {
