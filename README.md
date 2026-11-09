@@ -78,3 +78,17 @@ testing, cancellation guarantees and outstanding limitations.
 ## Stage 12.2: cancellation and fragment staging
 
 See `docs/23_stage12_2_durable_chunks_cancel.md` and `STAGE12_2_INSTALL.txt`.
+
+
+## Stage 12.4 — Contacts can be removed and readded
+
+A contact can be removed from the Contacts tab after explicit confirmation.
+Both participants lose access to all shared rooms until a new contact request
+is accepted. The rooms are kept (same IDs), and locally encrypted message
+histories remain readable throughout. Removal and acceptance appear as
+server-origin system notifications in each existing conversation, saved to
+local SQLite so they survive application restarts.
+
+After building and starting server 0.6.3, run
+`powershell -ExecutionPolicy Bypass -File .\scripts\contact_restore_smoke.ps1`.
+See `docs/25_stage12_4_contacts_restore.md`.

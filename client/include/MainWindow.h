@@ -91,6 +91,9 @@ private:
     void refreshRooms();
     void searchUsers();
     void sendContactRequest();
+    void removeContact();
+    void pollContactEvents();
+    void setContactAvailability(bool active);
     void actOnRequest(bool accept);
     void createRoom();
     void openRoom(const QJsonObject& room);
@@ -196,6 +199,10 @@ private:
     bool joining_ = false;
     bool keyPublishing_ = false;
     bool leaving_ = false;
+    bool contactActive_ = true;
+    bool contactEventsBusy_ = false;
+    qint64 lastContactEventId_ = 0;
+    quint64 timerTicks_ = 0;
     bool sending_ = false;
     quint64 outboundGeneration_ = 0;
     QFutureWatcher<PreparedAttachment>* preparationWatcher_ = nullptr;

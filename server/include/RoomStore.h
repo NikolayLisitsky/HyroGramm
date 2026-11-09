@@ -14,6 +14,7 @@ struct RoomInfo {
     qint64 creatorId = 0;
     qint64 peerId = 0;
     RoomOptions options;
+    bool contactActive = true;
 };
 
 enum class RoomCreateResult { Created, NotContact, Failed };
@@ -30,6 +31,7 @@ public:
     bool listOpen(qint64 userId, QJsonArray* rooms);
     RoomCloseResult close(qint64 roomId, qint64 userId);
     bool closeForPair(qint64 userId, qint64 otherUserId, QList<qint64>* ids);
+    bool openForPair(qint64 userId, qint64 otherUserId, QList<qint64>* ids);
 private:
     QSqlDatabase db_;
 };

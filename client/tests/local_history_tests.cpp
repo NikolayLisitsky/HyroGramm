@@ -95,6 +95,24 @@ int main(int argc, char* argv[]) {
         }
         if (!must(store.loadStagedRoom(QStringLiteral("18"), &staged, &error) && staged.isEmpty(),
                   "staged room isolation")) return 1;
+        StagedFragment incomplete{QStringLiteral("18b4b9f9-72a0-49fa-8613-842dc03fc8df"),
+                                  QStringLiteral("27"), 0, 1, QByteArray("UNFINISHED")};
+        if (!must(store.stageFragment(QStringLiteral("18"), incomplete, &error),
+                  "stage incomplete contact transfer")) return 1;
+        const StoredMessage removal{QStringLiteral("18"), QStringLiteral("contact-event-42"),
+                                    QStringLiteral("Система"), QStringLiteral("Контакт удалён"),
+                                    QStringLiteral("12:00:00"), false};
+        inserted = false;
+        if (!must(store.saveContactEvent(removal, true, &inserted, &error) && inserted,
+                  "save removal event atomically")) return 1;
+        if (!must(store.loadStagedRoom(QStringLiteral("18"), &staged, &error) && staged.empty(),
+                  "removal clears only pending data")) return 1;
+        if (!must(store.stageFragment(QStringLiteral("18"), incomplete, &error),
+                  "stage new transfer after reacceptance")) return 1;
+        if (!must(store.saveContactEvent(removal, true, &inserted, &error) && !inserted,
+                  "duplicate event is idempotent")) return 1;
+        if (!must(store.loadStagedRoom(QStringLiteral("18"), &staged, &error) && staged.size() == 1,
+                  "old event replay must not delete new transfer")) return 1;
     }
 
     // All message texts in the SQLite file are stored as authenticated
@@ -129,6 +147,13 @@ int main(int argc, char* argv[]) {
                   recovered.size() == 1 && recovered[0].packetId ==
                   QStringLiteral("9b5d6902-26a2-430d-8182-260d9cd35ad4"),
                   "cancel does not discard other packets")) return 1;
+        if (!must(store.discardStagedRoom(QStringLiteral("17"), &error),
+                  "remove staged fragments for deleted contact")) return 1;
+        if (!must(store.loadStagedRoom(QStringLiteral("17"), &recovered, &error) &&
+                  recovered.empty(), "staged chunks removed")) return 1;
+        entries.clear();
+        if (!must(store.loadRoom(QStringLiteral("17"), &entries, &error) &&
+                  entries.size() == 2, "history survives deletion of staged chunks")) return 1;
         store.close();
         if (!must(store.openAccount(QStringLiteral("27"), QStringLiteral("Another Password 123!"),
                                     &error, dir.path()), "second account")) return 1;

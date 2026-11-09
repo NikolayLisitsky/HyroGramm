@@ -1,3 +1,7 @@
+> Historical stage-9 notes. Stage 12.4 supersedes the old contact-deletion behavior.
+> Deleting a contact now **blocks** both users but **preserves** their open rooms,
+> so both can rejoin old room IDs after a new accepted contact request.
+
 # Stage 9.1: room lifecycle improvements
 
 - Multiple open rooms for the same accepted contact pair are allowed. Each has
@@ -14,7 +18,7 @@
 - `GET /api/rooms/{id}/dh/peer-key` includes `epoch` even while waiting.
 - The Qt UI exposes `Присоединиться` to reconnect after leaving.
 - `POST /api/rooms/{id}/close` closes only this room; removing an accepted
-  contact closes **all** their open rooms.
+  contact no longer closes those rooms as of Stage 12.4.
 - Old locally displayed chat messages are not persistent history. Messages
   encrypted for a previous DH epoch cannot be decrypted in the new epoch.
 - Security caveats unchanged: DH peer identity is not authenticated, AMQP

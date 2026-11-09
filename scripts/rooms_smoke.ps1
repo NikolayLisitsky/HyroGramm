@@ -81,10 +81,10 @@ $otherOpen = Invoke-RestMethod "$base/api/rooms/$($second.room_id)" -Headers $al
 Check ($otherOpen.room_id -eq $second.room_id) 'Closing room 1 must not close room 2'
 Write-Host 'Leave resets DH keys, close removes room access: PASS' -ForegroundColor Green
 
-# Verify removing a contact also closes its active room.
+# Verify removing a contact blocks its active rooms without deleting metadata.
 $newRoom = Post '/api/rooms' $bob @{contact_login=$alice.login;cipher='RC6';mode='CTR';padding='Zeros'}
 Invoke-RestMethod "$base/api/contacts/$($bob.id)" -Method Delete -Headers $alice.headers | Out-Null
 ExpectStatus 404 { Invoke-RestMethod "$base/api/rooms/$($newRoom.room_id)" -Headers $bob.headers }
 ExpectStatus 404 { Invoke-RestMethod "$base/api/rooms/$($second.room_id)" -Headers $bob.headers }
-Write-Host 'Contact deletion closes its room: PASS' -ForegroundColor Green
+Write-Host 'Contact deletion blocks its room: PASS' -ForegroundColor Green
 Write-Host 'HyroGramm rooms smoke: ALL PASS' -ForegroundColor Green

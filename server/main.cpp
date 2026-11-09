@@ -155,6 +155,12 @@ int main(int argc, char* argv[]) {
         qCritical() << "Cannot create/verify rooms schema:" << roomsSchemaPath;
         return 1;
     }
+    const QString eventsSchemaPath = QCoreApplication::applicationDirPath()
+        + QStringLiteral("/004_contact_events.sql");
+    if (!contacts.applySchema(eventsSchemaPath)) {
+        qCritical() << "Cannot initialize contact events:" << eventsSchemaPath;
+        return 1;
+    }
     RoomSessions roomSessions;
 #ifdef HYROGRAMM_ENABLE_RABBITMQ
     // Packet cancellation survives server restarts. The cancel record includes
@@ -204,7 +210,7 @@ int main(int argc, char* argv[]) {
     QHttpServer http;
     http.route("/health", []() {
         return QJsonObject{{"service", "HyroGrammServer"}, {"status", "ok"},
-                           {"version", "0.6.2"}};
+                           {"version", "0.6.3"}};
     });
 
     http.route("/api/auth/register", QHttpServerRequest::Method::Post,
@@ -364,6 +370,23 @@ int main(int argc, char* argv[]) {
         return QHttpServerResponse(QJsonObject{{"contacts", list}});
     });
 
+    // Event IDs are monotonically increasing and are scoped to the authenticated
+    // participant. Every event carries the IDs of the existing rooms of this pair.
+    http.route("/api/contacts/events", QHttpServerRequest::Method::Get,
+               [&store, &contacts](const QHttpServerRequest& request) -> QHttpServerResponse {
+        Account me;
+        if (!authenticated(request, store, &me)) return errorResponse("Unauthorized", Status::Unauthorized);
+        const QString afterText = request.query().queryItemValue(QStringLiteral("after"));
+        bool valid = afterText.isEmpty();
+        const qint64 after = afterText.isEmpty() ? 0 : afterText.toLongLong(&valid);
+        if (!valid || after < 0)
+            return errorResponse("Invalid event cursor", Status::BadRequest);
+        QJsonArray events;
+        if (!contacts.listEvents(me.id, after, &events))
+            return errorResponse("Database operation failed", Status::InternalServerError);
+        return QHttpServerResponse(QJsonObject{{"events", events}});
+    });
+
     http.route("/api/contacts/<arg>", QHttpServerRequest::Method::Delete,
                [&store, &contacts, &rooms, &roomSessions, &db
 #ifdef HYROGRAMM_ENABLE_RABBITMQ
@@ -382,14 +405,21 @@ int main(int argc, char* argv[]) {
             db.rollback();
             return actionResponse(result, QStringLiteral("removed"));
         }
-        QList<qint64> closed;
-        if (!rooms.closeForPair(me.id, otherId, &closed) || !db.commit()) {
+        QList<qint64> affected;
+        if (!rooms.openForPair(me.id, otherId, &affected) ||
+            !contacts.recordEvent(me.id, otherId, QStringLiteral("removed")) ||
+            !db.commit()) {
             db.rollback();
             return errorResponse("Database operation failed", Status::InternalServerError);
         }
-        for (qint64 roomId : closed) {
+        // Never mark the rooms closed: each client's encrypted SQLite history
+        // remains, and these same room IDs can be joined after re-acceptance.
+        // The authorization gate rejects DH, send, receive, and ACK requests
+        // for BOTH participants until their contact is accepted again.
+        for (qint64 roomId : affected) {
             roomSessions.forget(roomId);
 #ifdef HYROGRAMM_ENABLE_RABBITMQ
+            // Drop undelivered ciphertext and AMQP consumers, not SQLite history.
             if (broker) broker->dropRoom(roomId, me.id, otherId);
 #endif
         }
@@ -501,7 +531,7 @@ int main(int argc, char* argv[]) {
             return errorResponse("Not joined", Status::Conflict);
         // Do not purge pending ciphertext on leave. It may belong to an older
         // DH epoch; clients with an archived decryption key can retrieve it.
-        // Room close and contact deletion still purge their queues.
+        // Explicit room close or contact deletion purges their queues.
         return QHttpServerResponse(QJsonObject{{"status", "left"}});
     });
 

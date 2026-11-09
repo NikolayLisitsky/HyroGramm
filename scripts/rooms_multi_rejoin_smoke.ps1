@@ -86,5 +86,5 @@ Write-Host 'Closing one room preserves the other: PASS' -ForegroundColor Green
 $accountB = Get '/api/auth/me' $b
 Invoke-RestMethod "$base/api/contacts/$($accountB.id)" -Method Delete -Headers $a.headers | Out-Null
 ExpectStatus 404 { Get "/api/rooms/$idB" $a }
-Write-Host 'Contact deletion closes remaining rooms: PASS' -ForegroundColor Green
+Write-Host 'Contact deletion blocks remaining rooms: PASS' -ForegroundColor Green
 Write-Host 'HyroGramm room lifecycle smoke: ALL PASS' -ForegroundColor Green

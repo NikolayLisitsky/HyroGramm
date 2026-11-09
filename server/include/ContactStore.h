@@ -33,6 +33,8 @@ public:
     ContactActionResult reject(qint64 userId, qint64 requestId);
     ContactActionResult cancel(qint64 userId, qint64 requestId);
     ContactActionResult remove(qint64 userId, qint64 otherUserId);
+    bool recordEvent(qint64 actorId, qint64 peerId, const QString& action);
+    bool listEvents(qint64 userId, qint64 afterId, QJsonArray* events);
 
 private:
     QSqlDatabase db_;

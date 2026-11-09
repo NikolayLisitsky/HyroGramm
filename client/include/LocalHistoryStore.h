@@ -52,6 +52,10 @@ public:
     // inserted=false denotes an already-persisted message with the same ID.
     // A conflicting message ID is an error, never silently overwritten.
     [[nodiscard]] bool save(const StoredMessage& message, bool* inserted, QString* error);
+    // Atomically record a contact event and, on the first observed removal,
+    // discard only incomplete fragments in this room.
+    [[nodiscard]] bool saveContactEvent(const StoredMessage& message, bool removed,
+                                         bool* inserted, QString* error);
     [[nodiscard]] bool loadRoom(const QString& roomId, QVector<StoredMessage>* messages,
                                 QString* error);
     // Save the visible message and encrypted file bytes in one SQLite transaction.
@@ -69,6 +73,9 @@ public:
                                       QString* error);
     [[nodiscard]] bool discardStagedPacket(const QString& roomId, const QString& packetId,
                                             QString* error);
+    // Remove incomplete transfer data for a pair that is no longer a contact.
+    // Completed messages and attachments are not touched.
+    [[nodiscard]] bool discardStagedRoom(const QString& roomId, QString* error);
 
 private:
     [[nodiscard]] QByteArray encrypt(const QByteArray& plaintext) const;

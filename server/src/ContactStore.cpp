@@ -8,6 +8,7 @@
 #include <QSqlQuery>
 #include <QVariant>
 
+#include <algorithm>
 #include <utility>
 
 namespace hyro::server {
@@ -158,10 +159,39 @@ bool ContactStore::listContacts(qint64 userId, QJsonArray* contacts) {
 }
 
 ContactActionResult ContactStore::accept(qint64 userId, qint64 requestId) {
-    return changeRequest(db_, userId, requestId, QStringLiteral(
+    if (!db_.transaction()) return ContactActionResult::Failed;
+    QSqlQuery requester(db_);
+    if (!requester.prepare(QStringLiteral(
+            "SELECT requested_by FROM contact_links WHERE id = :id AND status = 'pending' "
+            "AND requested_by <> :recipient AND "
+            "(user_low_id = :low OR user_high_id = :high)"))) {
+        db_.rollback();
+        return ContactActionResult::Failed;
+    }
+    requester.bindValue(QStringLiteral(":id"), requestId);
+    requester.bindValue(QStringLiteral(":recipient"), userId);
+    requester.bindValue(QStringLiteral(":low"), userId);
+    requester.bindValue(QStringLiteral(":high"), userId);
+    if (!requester.exec()) {
+        db_.rollback();
+        return ContactActionResult::Failed;
+    }
+    if (!requester.next()) {
+        db_.rollback();
+        return ContactActionResult::NotFound;
+    }
+    const qint64 otherId = requester.value(0).toLongLong();
+    const auto result = changeRequest(db_, userId, requestId, QStringLiteral(
         "UPDATE contact_links SET status = 'accepted', accepted_at = now() "
         "WHERE id = :id AND status = 'pending' AND requested_by <> :me_requested "
         "AND (user_low_id = :me_low OR user_high_id = :me_high) RETURNING id"));
+    if (result != ContactActionResult::Done ||
+        !recordEvent(userId, otherId, QStringLiteral("accepted"))) {
+        db_.rollback();
+        return result == ContactActionResult::NotFound ? result : ContactActionResult::Failed;
+    }
+    if (!db_.commit()) { db_.rollback(); return ContactActionResult::Failed; }
+    return ContactActionResult::Done;
 }
 
 ContactActionResult ContactStore::reject(qint64 userId, qint64 requestId) {
@@ -188,6 +218,70 @@ ContactActionResult ContactStore::remove(qint64 userId, qint64 otherUserId) {
     q.bindValue(QStringLiteral(":high"), high);
     if (!q.exec()) return ContactActionResult::Failed;
     return q.next() ? ContactActionResult::Done : ContactActionResult::NotFound;
+}
+
+bool ContactStore::recordEvent(qint64 actorId, qint64 peerId, const QString& action) {
+    if (actorId <= 0 || peerId <= 0 || actorId == peerId ||
+        (action != QStringLiteral("accepted") && action != QStringLiteral("removed")))
+        return false;
+    QSqlQuery query(db_);
+    if (!query.prepare(QStringLiteral(
+            "INSERT INTO contact_events(actor_id, peer_id, action) "
+            "VALUES(:actor, :peer, :action)"))) return false;
+    query.bindValue(QStringLiteral(":actor"), actorId);
+    query.bindValue(QStringLiteral(":peer"), peerId);
+    query.bindValue(QStringLiteral(":action"), action);
+    return query.exec();
+}
+
+bool ContactStore::listEvents(qint64 userId, qint64 afterId, QJsonArray* events) {
+    if (!events || userId <= 0 || afterId < 0) return false;
+    QSqlQuery query(db_);
+    if (!query.prepare(QStringLiteral(
+            "SELECT e.id, e.actor_id, a.login, e.peer_id, p.login, e.action, e.created_at, "
+            "EXISTS (SELECT 1 FROM contact_links c WHERE "
+            "c.user_low_id = LEAST(e.actor_id, e.peer_id) AND "
+            "c.user_high_id = GREATEST(e.actor_id, e.peer_id) AND "
+            "c.status = 'accepted') AS contact_active_now "
+            "FROM contact_events e "
+            "JOIN users a ON a.id = e.actor_id "
+            "JOIN users p ON p.id = e.peer_id "
+            "WHERE (e.actor_id = :me_actor OR e.peer_id = :me_peer) AND e.id > :after "
+            "ORDER BY e.id ASC LIMIT 100"))) return false;
+    query.bindValue(QStringLiteral(":me_actor"), userId);
+    query.bindValue(QStringLiteral(":me_peer"), userId);
+    query.bindValue(QStringLiteral(":after"), afterId);
+    if (!query.exec()) return false;
+    QJsonArray result;
+    while (query.next()) {
+        const qint64 actor = query.value(1).toLongLong();
+        const qint64 peer = query.value(3).toLongLong();
+        QSqlQuery rooms(db_);
+        if (!rooms.prepare(QStringLiteral(
+                "SELECT id FROM secret_rooms WHERE "
+                "LEAST(creator_id, peer_id) = :low AND "
+                "GREATEST(creator_id, peer_id) = :high AND "
+                "created_at <= :event_time ORDER BY id"))) return false;
+        rooms.bindValue(QStringLiteral(":low"), std::min(actor, peer));
+        rooms.bindValue(QStringLiteral(":high"), std::max(actor, peer));
+        rooms.bindValue(QStringLiteral(":event_time"), query.value(6).toDateTime());
+        if (!rooms.exec()) return false;
+        QJsonArray roomIds;
+        while (rooms.next()) roomIds.append(QString::number(rooms.value(0).toLongLong()));
+        result.append(QJsonObject{
+            {"id", QString::number(query.value(0).toLongLong())},
+            {"actor_id", QString::number(actor)},
+            {"actor_login", query.value(2).toString()},
+            {"peer_id", QString::number(peer)},
+            {"peer_login", query.value(4).toString()},
+            {"action", query.value(5).toString()},
+            {"created_at", query.value(6).toDateTime().toUTC().toString(Qt::ISODateWithMs)},
+            {"contact_active_now", query.value(7).toBool()},
+            {"room_ids", roomIds}
+        });
+    }
+    *events = result;
+    return true;
 }
 
 } // namespace hyro::server

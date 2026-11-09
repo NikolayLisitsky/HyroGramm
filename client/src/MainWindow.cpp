@@ -66,7 +66,8 @@ MainWindow::MainWindow(QWidget* parent) : QMainWindow(parent), api_(this) {
     buildUi();
     timer_.setInterval(1400);
     connect(&timer_, &QTimer::timeout, this, [this] {
-        if (!roomId_.isEmpty() && !joining_ && !leaving_) checkSession();
+        if (api_.authenticated() && ++timerTicks_ % 3 == 0) pollContactEvents();
+        if (!roomId_.isEmpty() && contactActive_ && !joining_ && !leaving_) checkSession();
     });
     timer_.start();
 }
@@ -178,6 +179,10 @@ void MainWindow::buildUi() {
     contactsLayout->addWidget(new QLabel(QStringLiteral("Мои контакты")));
     contactsList_ = new QListWidget;
     contactsLayout->addWidget(contactsList_, 1);
+    auto* deleteContactButton = new QPushButton(QStringLiteral("Удалить выбранный контакт"));
+    deleteContactButton->setToolTip(QStringLiteral(
+        "Потребуется подтверждение. Переписка и старые комнаты сохранятся."));
+    contactsLayout->addWidget(deleteContactButton);
     contactsLayout->addWidget(new QLabel(QStringLiteral("Поиск пользователей")));
     searchInput_ = new QLineEdit;
     searchInput_->setPlaceholderText(QStringLiteral("От 2 строчных латинских букв"));
@@ -193,6 +198,7 @@ void MainWindow::buildUi() {
     connect(searchButton, &QPushButton::clicked, this, &MainWindow::searchUsers);
     connect(searchInput_, &QLineEdit::returnPressed, this, &MainWindow::searchUsers);
     connect(addButton, &QPushButton::clicked, this, &MainWindow::sendContactRequest);
+    connect(deleteContactButton, &QPushButton::clicked, this, &MainWindow::removeContact);
 
     auto* requestsTab = new QWidget;
     auto* requestsLayout = new QVBoxLayout(requestsTab);
@@ -435,12 +441,18 @@ void MainWindow::signedIn(const QString& token, QString password) {
         accountTitle_->setText(QStringLiteral("HyroGramm  •  @") + myLogin_);
         pages_->setCurrentIndex(1);
         notice(QStringLiteral("История зашифрована в SQLite. Вы вошли как @%1.").arg(myLogin_));
+        lastContactEventId_ = 0;
+        contactEventsBusy_ = false;
         refreshAll();
+        pollContactEvents();
     });
 }
 
 void MainWindow::logout() {
     ++accountVersion_;
+    contactEventsBusy_ = false;
+    lastContactEventId_ = 0;
+    timerTicks_ = 0;
     ackQueue_.clear();
     queuedAckIds_.clear();
     seenAckIds_.clear();
@@ -475,6 +487,7 @@ void MainWindow::refreshAll() {
     refreshContacts();
     refreshRequests();
     refreshRooms();
+    pollContactEvents();
 }
 
 void MainWindow::refreshContacts() {
@@ -517,21 +530,26 @@ void MainWindow::refreshRooms() {
         const QSignalBlocker blocker(roomsList_);
         roomsList_->clear();
         bool foundActive = false;
+        bool activeContact = true;
         int row = 0, activeRow = -1;
         for (const auto& value : response.data.value(QStringLiteral("rooms")).toArray()) {
             const auto o = value.toObject();
             const QString id = idFrom(o, "room_id");
             const QString peer = idFrom(o, "creator_id") == myId_
                 ? idFrom(o, "peer_id") : idFrom(o, "creator_id");
-            addJsonItem(roomsList_, QStringLiteral("#%1 · %2/%3 · ID %4")
-                            .arg(id, idFrom(o,"cipher"), idFrom(o,"mode"), peer), o);
-            if (id == roomId_) foundActive = true;
+            const bool canWrite = o.value(QStringLiteral("contact_active")).toBool(true);
+            addJsonItem(roomsList_, QStringLiteral("#%1 · %2/%3 · ID %4%5")
+                            .arg(id, idFrom(o,"cipher"), idFrom(o,"mode"), peer,
+                                 canWrite ? QString() : QStringLiteral(" · Контакт удалён")), o);
+            if (id == roomId_) { foundActive = true; activeContact = canWrite; }
             if (id == (roomId_.isEmpty() ? selectedRoom : roomId_)) activeRow = row;
             ++row;
         }
         if (!roomId_.isEmpty() && !foundActive) {
             resetRoomState();
-            notice(QStringLiteral("Комната закрыта или контакт удалён."), true);
+            notice(QStringLiteral("Комната окончательно закрыта."), true);
+        } else if (!roomId_.isEmpty()) {
+            setContactAvailability(activeContact);
         }
         if (activeRow >= 0 && activeRow < roomsList_->count())
             roomsList_->setCurrentRow(activeRow);
@@ -580,6 +598,168 @@ void MainWindow::actOnRequest(bool accept) {
         notice(response.ok() ? QStringLiteral("Заявка обработана.") : response.error, !response.ok());
         if (response.ok()) { refreshRequests(); refreshContacts(); }
     });
+}
+
+void MainWindow::removeContact() {
+    const QJsonObject user = decodeItem(contactsList_->currentItem());
+    const QString otherId = idFrom(user, "user_id");
+    const QString login = idFrom(user, "login");
+    if (otherId.isEmpty() || login.isEmpty()) {
+        notice(QStringLiteral("Сначала выберите контакт для удаления."), true);
+        return;
+    }
+    QMessageBox confirm(this);
+    confirm.setIcon(QMessageBox::Warning);
+    confirm.setWindowTitle(QStringLiteral("Подтверждение удаления контакта"));
+    confirm.setText(QStringLiteral("Вы точно хотите удалить контакт @%1?").arg(login));
+    confirm.setInformativeText(QStringLiteral(
+        "Вы оба потеряете возможность писать друг другу до повторного добавления. "
+        "Старая переписка и комнаты останутся доступными для просмотра."));
+    QPushButton* removeButton = confirm.addButton(
+        QStringLiteral("Подтвердить удаление"), QMessageBox::DestructiveRole);
+    QPushButton* cancelButton = confirm.addButton(
+        QStringLiteral("Отмена"), QMessageBox::RejectRole);
+    confirm.setDefaultButton(cancelButton);
+    confirm.exec();
+    if (confirm.clickedButton() != removeButton) return;
+    const quint64 account = accountVersion_;
+    api_.remove(QStringLiteral("/api/contacts/") + otherId,
+                [this, account, login](const ApiResponse& response) {
+        if (account != accountVersion_) return;
+        if (!response.ok()) {
+            QMessageBox::warning(this, QStringLiteral("Удаление контакта"), response.error);
+            return;
+        }
+        notice(QStringLiteral("Контакт @%1 удалён. История сохранена.").arg(login));
+        refreshAll();
+    });
+}
+
+void MainWindow::pollContactEvents() {
+    if (!api_.authenticated() || !historyStore_.isOpen() || contactEventsBusy_) return;
+    contactEventsBusy_ = true;
+    const quint64 account = accountVersion_;
+    api_.get(QStringLiteral("/api/contacts/events?after=%1").arg(lastContactEventId_),
+             [this, account](const ApiResponse& response) {
+        if (account != accountVersion_) return;
+        contactEventsBusy_ = false;
+        if (!response.ok()) { notice(QStringLiteral("События контактов: ") + response.error, true); return; }
+        const QJsonArray events = response.data.value(QStringLiteral("events")).toArray();
+        bool newEvents = false;
+        for (const auto& value : events) {
+            const QJsonObject event = value.toObject();
+            bool numberOk = false;
+            const qint64 eventId = idFrom(event, "id").toLongLong(&numberOk);
+            if (!numberOk || eventId <= lastContactEventId_) continue;
+            const QString actorId = idFrom(event, "actor_id");
+            const QString peerId = idFrom(event, "peer_id");
+            const QString kind = idFrom(event, "action");
+            if (kind != QStringLiteral("removed") && kind != QStringLiteral("accepted")) continue;
+            if (actorId != myId_ && peerId != myId_) continue;
+            const bool mine = actorId == myId_;
+            const QString login = mine ? idFrom(event, "peer_login")
+                                       : idFrom(event, "actor_login");
+            const QString message = kind == QStringLiteral("removed")
+                ? (mine ? QStringLiteral("Вы удалили пользователя @%1 из контактов.")
+                        : QStringLiteral("Пользователь @%1 удалил ваш контакт."))
+                : (mine ? QStringLiteral("Вы добавили пользователя @%1 в контакты.")
+                        : QStringLiteral("Пользователь @%1 добавил вас в контакты."));
+            const QString body = message.arg(login);
+            const bool discardIncomplete = kind == QStringLiteral("removed") &&
+                !event.value(QStringLiteral("contact_active_now")).toBool();
+            const QDateTime happened = QDateTime::fromString(
+                idFrom(event, "created_at"), Qt::ISODateWithMs);
+            const QString timestamp = happened.isValid()
+                ? happened.toLocalTime().toString(QStringLiteral("dd.MM.yyyy HH:mm:ss"))
+                : QDateTime::currentDateTime().toString(QStringLiteral("dd.MM.yyyy HH:mm:ss"));
+            bool saved = true;
+            for (const auto& roomValue : event.value(QStringLiteral("room_ids")).toArray()) {
+                const QString eventRoom = roomValue.toString();
+                if (eventRoom.isEmpty()) continue;
+                const QString messageId = QStringLiteral("contact-event-%1").arg(eventId);
+                const StoredMessage record{eventRoom, messageId,
+                                           QStringLiteral("Система"), body, timestamp, false};
+                QString error;
+                bool inserted = false;
+                if (!historyStore_.saveContactEvent(
+                        record, discardIncomplete, &inserted, &error)) {
+                    notice(QStringLiteral("Не удалось сохранить уведомление: ") + error, true);
+                    saved = false;
+                    break;
+                }
+                if (discardIncomplete && inserted) {
+                    // The server invalidated pending deliveries for this pair.
+                    // Only incomplete fragments are discarded, never old messages.
+                    roomPackets_.remove(eventRoom);
+                    if (eventRoom == roomId_) {
+                        packets_.clear();
+                        undecryptablePackets_[eventRoom].clear();
+                        completed_.clear();
+                    }
+                }
+                if (inserted && historyLoaded_.contains(eventRoom)) {
+                    const ChatLine line{record.author, record.body, record.timestamp,
+                                        false, record.messageId};
+                    roomHistory_[eventRoom].append(line);
+                    if (eventRoom == roomId_) renderMessage(line);
+                }
+            }
+            if (!saved) break;  // Retry with the same event cursor.
+            lastContactEventId_ = eventId;
+            newEvents = true;
+        }
+        if (newEvents) {
+            refreshContacts();
+            refreshRequests();
+            refreshRooms();
+        }
+        if (events.size() == 100 && !events.isEmpty() &&
+            lastContactEventId_ == idFrom(events.last().toObject(), "id").toLongLong())
+            QTimer::singleShot(0, this, [this] { pollContactEvents(); });
+    });
+}
+
+void MainWindow::setContactAvailability(bool active) {
+    if (roomId_.isEmpty() || contactActive_ == active) return;
+    contactActive_ = active;
+    if (!active) {
+        // The server has already revoked access for both peers. Cancel local
+        // sending and discard volatile DH state, but never touch SQLite history.
+        cancelBackgroundJobs();
+        ++outboundGeneration_;
+        ++roomVersion_;
+        joining_ = false;
+        keyPublishing_ = false;
+        leaving_ = false;
+        peerBusy_ = false;
+        sessionBusy_ = false;
+        pollBusy_ = false;
+        sending_ = false;
+        outbound_.clear();
+        outboundText_.clear();
+        outboundPacketId_.clear();
+        outboundAttachment_ = {};
+        outboundIsAttachment_ = false;
+        roomCrypto_.remove(roomId_);
+        previousRoomKeys_.remove(roomId_);
+        publishedRoomKeys_.remove(roomId_);
+        roomEpoch_.remove(roomId_);
+        crypto_ = QSharedPointer<ChatCrypto>::create();
+        sessionEpoch_.clear();
+        keyStatus_->setText(QStringLiteral(
+            "Контакт удалён. История доступна, но сообщения и файлы запрещены "
+            "до повторного принятия заявки."));
+        sendButton_->setEnabled(false);
+        attachButton_->setEnabled(false);
+        compose_->setEnabled(false);
+        closeButton_->setEnabled(false);
+        notice(QStringLiteral("Контакт удалён: доступ к переписке заблокирован."), true);
+    } else {
+        keyStatus_->setText(QStringLiteral("Контакт восстановлен. Подключаем новый DH-сеанс…"));
+        compose_->setEnabled(true);
+        closeButton_->setEnabled(true);
+        joinActiveRoom(roomVersion_);
+    }
 }
 
 void MainWindow::createRoom() {
@@ -665,6 +845,7 @@ void MainWindow::resetRoomState() {
     keyPublishing_ = false;
     leaving_ = false;
     options_ = {};
+    contactActive_ = true;
     roomTitle_->setText(QStringLiteral("Выберите комнату"));
     keyStatus_->setText(QStringLiteral("Не подключено"));
     chat_->clear();  // Clear only the view; roomHistory_ remains untouched.
@@ -735,6 +916,7 @@ void MainWindow::openRoom(const QJsonObject& room) {
     roomPeer_ = idFrom(room, "peer_id");
     peerId_ = roomCreator_ == myId_ ? roomPeer_ : roomCreator_;
     options_ = {idFrom(room, "cipher"), idFrom(room, "mode"), idFrom(room, "padding")};
+    contactActive_ = room.value(QStringLiteral("contact_active")).toBool(true);
     crypto_ = roomCrypto_.value(nextId);
     if (!crypto_) {
         crypto_ = QSharedPointer<ChatCrypto>::create();
@@ -782,12 +964,22 @@ void MainWindow::openRoom(const QJsonObject& room) {
     }
     discardButton_->setEnabled(!undecryptablePackets_.value(roomId_).isEmpty());
     keyStatus_->setText(QStringLiteral("Проверяем DH-сеанс комнаты…"));
-    closeButton_->setEnabled(true);
+    closeButton_->setEnabled(contactActive_);
+    if (!contactActive_) {
+        keyStatus_->setText(QStringLiteral(
+            "Контакт удалён. Старая история сохранена, но переписываться нельзя. "
+            "Отправьте новую заявку и дождитесь принятия."));
+        sendButton_->setEnabled(false);
+        attachButton_->setEnabled(false);
+        compose_->setEnabled(false);
+        return;
+    }
     joining_ = true;
     joinActiveRoom(roomVersion_);
 }
 
 void MainWindow::joinActiveRoom(quint64 version) {
+    if (roomId_.isEmpty() || !contactActive_) return;
     joining_ = true;
     api_.post(roomPath(QStringLiteral("/join")), {}, [this, version](const ApiResponse& response) {
         if (version != roomVersion_ || roomId_.isEmpty()) return;
@@ -830,7 +1022,7 @@ void MainWindow::joinActiveRoom(quint64 version) {
 }
 
 void MainWindow::publishOwnKey() {
-    if (roomId_.isEmpty() || keyPublishing_) return;
+    if (roomId_.isEmpty() || keyPublishing_ || !contactActive_) return;
     keyPublishing_ = true;
     const quint64 version = roomVersion_;
     const quint64 account = accountVersion_;
@@ -903,7 +1095,7 @@ void MainWindow::rotateLocalKeys(const QString& epoch) {
 }
 
 void MainWindow::checkSession() {
-    if (roomId_.isEmpty() || sessionBusy_ || joining_ || leaving_) return;
+    if (roomId_.isEmpty() || !contactActive_ || sessionBusy_ || joining_ || leaving_) return;
     sessionBusy_ = true;
     const quint64 version = roomVersion_;
     api_.get(roomPath(QStringLiteral("/session")), [this, version](const ApiResponse& response) {
@@ -911,9 +1103,10 @@ void MainWindow::checkSession() {
         sessionBusy_ = false;
         if (leaving_) return;
         if (response.status == 404) {
-            resetRoomState();
+            // A deleted contact still has an old room, visible as read-only.
+            // Refresh its actual state instead of erasing the chat view.
             refreshRooms();
-            notice(QStringLiteral("Комната закрыта или контакт удалён."), true);
+            pollContactEvents();
             return;
         }
         if (!response.ok()) { notice(response.error, true); return; }
@@ -935,7 +1128,8 @@ void MainWindow::checkSession() {
 }
 
 void MainWindow::fetchPeerKey() {
-    if (peerBusy_ || keyPublishing_ || joining_ || roomId_.isEmpty() || crypto_->ready()) return;
+    if (peerBusy_ || keyPublishing_ || joining_ || roomId_.isEmpty() ||
+        !contactActive_ || crypto_->ready()) return;
     peerBusy_ = true;
     const quint64 version = roomVersion_;
     api_.get(roomPath(QStringLiteral("/dh/peer-key")), [this, version](const ApiResponse& response) {
@@ -1002,7 +1196,9 @@ void MainWindow::closeRoom() {
 }
 
 void MainWindow::renderMessage(const ChatLine& entry) {
-    const QString color = entry.outgoing ? QStringLiteral("#9ac4ff") : QStringLiteral("#aee3cf");
+    const QString color = entry.who == QStringLiteral("Система")
+        ? QStringLiteral("#e5c185")
+        : (entry.outgoing ? QStringLiteral("#9ac4ff") : QStringLiteral("#aee3cf"));
     QString html = entry.body.toHtmlEscaped().replace(u'\n', QStringLiteral("<br>"));
     if (!entry.attachmentName.isEmpty()) {
         html = QStringLiteral("📎 <b>%1</b> (%2)<br>")
@@ -1138,7 +1334,7 @@ bool MainWindow::appendAttachmentMessage(const QString& who, const AttachmentPay
 }
 
 void MainWindow::sendMessage() {
-    if (!crypto_->ready() || sending_ || roomId_.isEmpty()) return;
+    if (!crypto_->ready() || !contactActive_ || sending_ || roomId_.isEmpty()) return;
     if (!stagedAttachmentPath_.isEmpty()) {
         sendSelectedFile(); // the current text becomes the attachment caption
         return;
@@ -1181,7 +1377,7 @@ void MainWindow::clearStagedAttachment() {
 }
 
 void MainWindow::attachFile() {
-    if (roomId_.isEmpty() || !crypto_->ready() || sending_) return;
+    if (roomId_.isEmpty() || !contactActive_ || !crypto_->ready() || sending_) return;
     const QString path = QFileDialog::getOpenFileName(this, QStringLiteral("Прикрепить файл (до 50 МиБ)"));
     if (path.isEmpty()) return;
     const QFileInfo info(path);
@@ -1205,10 +1401,10 @@ void MainWindow::attachFile() {
 }
 
 void MainWindow::updateSendingUi(bool active) {
-    sendButton_->setEnabled(!active && !roomId_.isEmpty() && crypto_->ready());
-    attachButton_->setEnabled(!active && !roomId_.isEmpty() && crypto_->ready());
+    sendButton_->setEnabled(!active && !roomId_.isEmpty() && contactActive_ && crypto_->ready());
+    attachButton_->setEnabled(!active && !roomId_.isEmpty() && contactActive_ && crypto_->ready());
     removeFileButton_->setEnabled(!active);
-    compose_->setEnabled(!active);
+    compose_->setEnabled(!active && contactActive_);
     if (cancelSendButton_) cancelSendButton_->setVisible(active);
 }
 
@@ -1363,7 +1559,7 @@ void MainWindow::discardInboundTransfer() {
 }
 
 void MainWindow::sendSelectedFile() {
-    if (!crypto_->ready() || sending_ || roomId_.isEmpty() || stagedAttachmentPath_.isEmpty()) return;
+    if (!crypto_->ready() || !contactActive_ || sending_ || roomId_.isEmpty() || stagedAttachmentPath_.isEmpty()) return;
     const QFileInfo info(stagedAttachmentPath_);
     if (!info.isFile() || !info.isReadable() || info.size() != stagedAttachmentSize_ ||
         info.lastModified() != stagedAttachmentModified_ ||
@@ -1494,7 +1690,7 @@ void MainWindow::sendSelectedFile() {
 }
 
 void MainWindow::sendNextFragment() {
-    if (!sending_ || roomId_.isEmpty() || preparationWatcher_) return;
+    if (!sending_ || roomId_.isEmpty() || !contactActive_ || preparationWatcher_) return;
     if (outboundIndex_ >= outbound_.size()) {
         sending_ = false;
         updateSendingUi(false);
@@ -1572,7 +1768,7 @@ void MainWindow::sendNextFragment() {
 void MainWindow::pollFragments() {
     // Pause is per packet. Other encrypted packets continue arriving.
     // Pausing skips decryption only; each staged chunk is still ACKed.
-    if (pollBusy_ || roomId_.isEmpty() || !crypto_->ready()) return;
+    if (pollBusy_ || roomId_.isEmpty() || !contactActive_ || !crypto_->ready()) return;
     pollBusy_ = true;
     const quint64 version = roomVersion_;
     api_.get(roomPath(QStringLiteral("/fragments")), [this, version](const ApiResponse& response) {

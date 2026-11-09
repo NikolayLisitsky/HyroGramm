@@ -1,5 +1,5 @@
 cmake_minimum_required(VERSION 3.24)
-project(HyroGramm VERSION 0.6.2 LANGUAGES CXX)
+project(HyroGramm VERSION 0.6.3 LANGUAGES CXX)
 
 set(CMAKE_CXX_STANDARD 20)
 set(CMAKE_CXX_STANDARD_REQUIRED ON)
@@ -104,6 +104,7 @@ if(HYROGRAMM_BUILD_APPS)
         configure_file(server/sql/001_auth.sql "${CMAKE_CURRENT_BINARY_DIR}/001_auth.sql" COPYONLY)
         configure_file(server/sql/002_contacts.sql "${CMAKE_CURRENT_BINARY_DIR}/002_contacts.sql" COPYONLY)
         configure_file(server/sql/003_rooms.sql "${CMAKE_CURRENT_BINARY_DIR}/003_rooms.sql" COPYONLY)
+        configure_file(server/sql/004_contact_events.sql "${CMAKE_CURRENT_BINARY_DIR}/004_contact_events.sql" COPYONLY)
         if(HYROGRAMM_BUILD_TESTS AND BUILD_TESTING)
             add_executable(hyro_auth_security_tests
                 server/tests/auth_security_tests.cpp

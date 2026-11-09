@@ -536,4 +536,34 @@ bool LocalHistoryStore::discardStagedPacket(const QString& roomId,
     return true;
 }
 
+bool LocalHistoryStore::saveContactEvent(const StoredMessage& message, bool removed,
+                                          bool* inserted, QString* error) {
+    if (inserted) *inserted = false;
+    if (!isOpen() || !database_.transaction())
+        return fail(error, QStringLiteral("Не удалось начать транзакцию уведомления."));
+    bool newlyInserted = false;
+    if (!save(message, &newlyInserted, error) ||
+        (removed && newlyInserted && !discardStagedRoom(message.roomId, error))) {
+        database_.rollback();
+        return false;
+    }
+    if (!database_.commit()) {
+        if (error) *error = database_.lastError().text();
+        database_.rollback();
+        return false;
+    }
+    if (inserted) *inserted = newlyInserted;
+    return true;
+}
+
+bool LocalHistoryStore::discardStagedRoom(const QString& roomId, QString* error) {
+    if (!isOpen() || !validId(roomId))
+        return fail(error, QStringLiteral("Некорректный ID комнаты."));
+    QSqlQuery query(database_);
+    if (!query.prepare(QStringLiteral("DELETE FROM pending_fragments WHERE room_id = :room")))
+        return fail(error, query.lastError().text());
+    query.bindValue(QStringLiteral(":room"), roomId);
+    return query.exec() ? true : fail(error, query.lastError().text());
+}
+
 } // namespace hyro::client

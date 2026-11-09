@@ -4,6 +4,7 @@
 #include <QDebug>
 #include <QSqlError>
 #include <QSqlQuery>
+#include <QSqlRecord>
 #include <QVariant>
 
 #include <algorithm>
@@ -17,6 +18,7 @@ RoomInfo readRoom(const QSqlQuery& q) {
     r.creatorId = q.value(1).toLongLong();
     r.peerId = q.value(2).toLongLong();
     r.options = {q.value(3).toString(), q.value(4).toString(), q.value(5).toString()};
+    if (q.record().count() > 6) r.contactActive = q.value(6).toBool();
     return r;
 }
 }
@@ -26,7 +28,8 @@ QJsonObject roomInfoJson(const RoomInfo& r) {
             {"creator_id", QString::number(r.creatorId)},
             {"peer_id", QString::number(r.peerId)},
             {"cipher", r.options.cipher}, {"mode", r.options.mode},
-            {"padding", r.options.padding}, {"status", "open"}};
+            {"padding", r.options.padding}, {"status", "open"},
+            {"contact_active", r.contactActive}};
 }
 
 RoomStore::RoomStore(QSqlDatabase db) : db_(std::move(db)) {}
@@ -107,11 +110,12 @@ bool RoomStore::listOpen(qint64 userId, QJsonArray* rooms) {
     if (!rooms) return false;
     QSqlQuery q(db_);
     if (!q.prepare(QStringLiteral(
-        "SELECT r.id, r.creator_id, r.peer_id, r.cipher, r.mode, r.padding "
-        "FROM secret_rooms r JOIN contact_links c "
-        "ON c.user_low_id = LEAST(r.creator_id, r.peer_id) "
-        "AND c.user_high_id = GREATEST(r.creator_id, r.peer_id) "
-        "WHERE r.status = 'open' AND c.status = 'accepted' "
+        "SELECT r.id, r.creator_id, r.peer_id, r.cipher, r.mode, r.padding, "
+        "EXISTS(SELECT 1 FROM contact_links c WHERE "
+        "c.user_low_id = LEAST(r.creator_id, r.peer_id) AND "
+        "c.user_high_id = GREATEST(r.creator_id, r.peer_id) AND "
+        "c.status = 'accepted') AS contact_active "
+        "FROM secret_rooms r WHERE r.status = 'open' "
         "AND (r.creator_id = :creator OR r.peer_id = :peer) ORDER BY r.id DESC")))
         return false;
     q.bindValue(QStringLiteral(":creator"), userId);
@@ -153,6 +157,22 @@ bool RoomStore::closeForPair(qint64 userId, qint64 otherUserId, QList<qint64>* i
     QList<qint64> closed;
     while (q.next()) closed.append(q.value(0).toLongLong());
     *ids = closed;
+    return true;
+}
+
+bool RoomStore::openForPair(qint64 userId, qint64 otherUserId, QList<qint64>* ids) {
+    if (!ids) return false;
+    QSqlQuery query(db_);
+    if (!query.prepare(QStringLiteral(
+            "SELECT id FROM secret_rooms WHERE status = 'open' "
+            "AND LEAST(creator_id, peer_id) = :low "
+            "AND GREATEST(creator_id, peer_id) = :high"))) return false;
+    query.bindValue(QStringLiteral(":low"), std::min(userId, otherUserId));
+    query.bindValue(QStringLiteral(":high"), std::max(userId, otherUserId));
+    if (!query.exec()) return false;
+    QList<qint64> result;
+    while (query.next()) result.append(query.value(0).toLongLong());
+    *ids = result;
     return true;
 }
 
