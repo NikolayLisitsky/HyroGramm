@@ -33,7 +33,7 @@ function ContainsRoom($collection, [string]$id, [bool]$active) {
 }
 
 $health = Invoke-RestMethod "$base/health"
-Must ($health.version -eq '0.6.3') 'Stage 12.4 server is not running'
+Must ($health.version -eq '0.7.0') 'Stage 12.4 server is not running'
 $a = Account 'resta_'
 $b = Account 'restb_'
 $invite = Post '/api/contacts/requests' $a @{login=$b.login}

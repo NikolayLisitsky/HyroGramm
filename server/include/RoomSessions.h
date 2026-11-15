@@ -20,6 +20,12 @@ public:
     RoomSessionResult join(const RoomInfo& room, qint64 userId, const QByteArray& tokenDigest);
     RoomSessionResult leave(const RoomInfo& room, qint64 userId, const QByteArray& tokenDigest);
     RoomSessionResult publish(const RoomInfo& room, qint64 userId, const QByteArray& tokenDigest, const QByteArray& key);
+    // Keys are ready when BOTH currently joined clients publish DH keys.
+    // This is NOT peer identity authentication.
+    bool keysReady(const RoomInfo& room, qint64 userId,
+                   const QByteArray& tokenDigest) const;
+    bool isCurrentEpoch(const RoomInfo& room, qint64 userId,
+                        const QByteArray& tokenDigest, const QString& epoch) const;
     bool isJoined(const RoomInfo& room, qint64 userId, const QByteArray& tokenDigest) const;
     bool peerKey(const RoomInfo& room, qint64 userId, const QByteArray& tokenDigest, QByteArray* key) const;
     QJsonObject status(const RoomInfo& room, qint64 userId, const QByteArray& tokenDigest) const;

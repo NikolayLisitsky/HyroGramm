@@ -55,6 +55,10 @@ int main(int argc, char* argv[]) {
     assert(sessions.status(r, 5, tokenA).value("both_keys_published").toBool());
     const QString epochBefore = sessions.status(r, 5, tokenA).value("epoch").toString();
     assert(!epochBefore.isEmpty());
+    assert(sessions.keysReady(r, 5, tokenA));
+    assert(sessions.keysReady(r, 13, tokenB));
+    assert(!sessions.keysReady(r, 5, tokenOther));
+    assert(sessions.isCurrentEpoch(r, 5, tokenA, epochBefore));
 
     RoomInfo anotherRoom = r;
     anotherRoom.id = 8;
@@ -69,6 +73,8 @@ int main(int argc, char* argv[]) {
     assert(!sessions.peerKey(r, 5, tokenA, &key));
     const QString epochAfter = sessions.status(r, 5, tokenA).value("epoch").toString();
     assert(epochAfter != epochBefore);
+    assert(!sessions.keysReady(r, 5, tokenA));
+    assert(!sessions.isCurrentEpoch(r, 5, tokenA, epochBefore));
     // Leaving one room must not invalidate another room for the same contact pair.
     assert(sessions.peerKey(anotherRoom, 5, tokenA, &key) && key == second);
     assert(sessions.join(r, 13, tokenB) == RoomSessionResult::Done);
@@ -83,6 +89,11 @@ int main(int argc, char* argv[]) {
     assert(!sessions.isJoined(r, 5, tokenOther));
     sessions.forget(r.id);
     assert(!sessions.peerKey(r, 5, tokenA, &key));
+    // A fresh in-memory room must never reuse an old epoch (including after
+    // a process restart). A numeric epoch starting at 1 caused stale keys.
+    RoomSessions freshSessions;
+    assert(freshSessions.join(r, 5, tokenA) == RoomSessionResult::Done);
+    assert(freshSessions.status(r, 5, tokenA).value("epoch").toString() != epochAfter);
     std::cout << "Room rules and volatile key relay: PASS\n";
     return 0;
 }

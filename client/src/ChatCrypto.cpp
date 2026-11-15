@@ -1,4 +1,5 @@
 #include "ChatCrypto.h"
+#include "KeyDerivation.h"
 
 #include <QUuid>
 
@@ -46,7 +47,7 @@ bool sameOptions(const crypto::MessageOptions& a, const crypto::MessageOptions& 
 }
 
 ChatCrypto::SessionSnapshot::~SessionSnapshot() {
-    std::fill(key.begin(), key.end(), 0);
+    crypto::secure_erase(key.data(), key.size());
 }
 
 ChatCrypto::SessionSnapshot ChatCrypto::snapshot() const {
@@ -60,13 +61,14 @@ ChatCrypto::SessionSnapshot ChatCrypto::snapshot() const {
 ChatCrypto::~ChatCrypto() { reset(); }
 
 void ChatCrypto::reset() noexcept {
-    std::fill(dh_.private_key.begin(), dh_.private_key.end(), 0);
-    std::fill(sessionKey_.begin(), sessionKey_.end(), 0);
+    crypto::secure_erase(dh_.private_key.data(), dh_.private_key.size());
+    crypto::secure_erase(sessionKey_.data(), sessionKey_.size());
     dh_ = {};
     sessionKey_.clear();
-    context_.fill('\0');
+    crypto::secure_erase(context_.data(), static_cast<std::size_t>(context_.size()));
     context_.clear();
     peerFingerprint_.clear();
+    verificationCode_.clear();
 }
 
 QString ChatCrypto::startExchange() {
@@ -78,7 +80,7 @@ QString ChatCrypto::startExchange() {
 }
 
 void ChatCrypto::finishExchange(const QString& peerHex, const QByteArray& keyContext,
-                                const QByteArray& expected) {
+                                const QByteArray& expected, const QByteArray& epoch) {
     if (dh_.private_key.empty() || keyContext.isEmpty() || keyContext != expected)
         throw std::runtime_error("No DH state or room context mismatch");
     if (peerHex.size() != 768) throw std::runtime_error("Invalid DH public key size");
@@ -91,11 +93,33 @@ void ChatCrypto::finishExchange(const QString& peerHex, const QByteArray& keyCon
     const auto peer = bytes(pub);
     if (!crypto::DiffieHellman::validate_public_key(peer))
         throw std::runtime_error("Invalid DH public key subgroup");
+    if (!epoch.isEmpty() && (epoch.size() > 64 || epoch.contains('|') || epoch.contains('\0')))
+        throw std::runtime_error("Invalid DH session epoch");
+    // Stage 13.3: a new server epoch produces a different encryption key,
+    // even if the same DH key material was accidentally replayed.
+    const QByteArray binding = epoch.isEmpty() ? keyContext : keyContext + "|epoch=" + epoch;
     auto derived = crypto::DiffieHellman::derive_session_key(
-        dh_.private_key, dh_.public_key, peer, bytes(keyContext), 32);
-    std::fill(sessionKey_.begin(), sessionKey_.end(), 0);
+        dh_.private_key, dh_.public_key, peer, bytes(binding), 32);
+    crypto::secure_erase(sessionKey_.data(), sessionKey_.size());
     sessionKey_ = std::move(derived);
-    context_ = keyContext;
+    context_ = binding;
+
+    // Both peers compute the same authentication code: fixed-size DH public
+    // keys are sorted, then hashed along with the authenticated room context
+    // and server epoch. An attacker substituting DH keys produces a different
+    // code on the two endpoints unless users neglect independent comparison.
+    QByteArray sasInput("HyroGramm-DH-SAS-v1|");
+    sasInput += QByteArray::number(binding.size()) + '|';
+    sasInput += binding;
+    const QByteArray own = toQt(dh_.public_key);
+    if (own < pub) { sasInput += own; sasInput += pub; }
+    else { sasInput += pub; sasInput += own; }
+    const auto sasDigest = crypto::sha256(bytes(sasInput));
+    const QByteArray sasHex = QByteArray(
+        reinterpret_cast<const char*>(sasDigest.data()), qsizetype(sasDigest.size())).toHex().left(16).toUpper();
+    verificationCode_ = QStringLiteral("%1-%2-%3-%4")
+        .arg(QString::fromLatin1(sasHex.mid(0, 4)), QString::fromLatin1(sasHex.mid(4, 4)),
+             QString::fromLatin1(sasHex.mid(8, 4)), QString::fromLatin1(sasHex.mid(12, 4)));
     const auto fingerprint = crypto::sha256(peer);
     peerFingerprint_ = QString::fromLatin1(
         QByteArray(reinterpret_cast<const char*>(fingerprint.data()),

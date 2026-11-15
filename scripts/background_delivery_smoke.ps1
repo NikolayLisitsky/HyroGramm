@@ -1,4 +1,4 @@
-﻿# Stage 9.2: RabbitMQ transport must not require the recipient to view/join a room.
+# Stage 13 regression: recipient may hide chat after DH key agreement.
 # Synthetic opaque bytes verify the queue; Qt integration verifies actual E2EE.
 $ErrorActionPreference = 'Stop'
 $base = 'http://127.0.0.1:8080'
@@ -19,7 +19,7 @@ function Get($path, $who) { Invoke-RestMethod "$base$path" -Headers $who.headers
 function WaitReady([scriptblock]$f) {
     for ($i=0; $i -lt 60; $i++) {
         $r = & $f
-        if ($r.status -ne 'queue_initializing') { return $r }
+        if ($r.status -eq 'broker_confirmed') { return $r }
         Start-Sleep -Milliseconds 150
     }
     throw 'Queue initialization timeout'
@@ -31,19 +31,27 @@ Post "/api/contacts/requests/$($invite.request_id)/accept" $b @{} | Out-Null
 $room = Post '/api/rooms' $a @{contact_login=$b.name;cipher='RC6';mode='CBC';padding='PKCS7'}
 $id = $room.room_id
 Post "/api/rooms/$id/join" $a @{} | Out-Null
-# Deliberately do NOT join the recipient until after the message was sent.
-Must (-not (Get "/api/rooms/$id/session" $b).session.joined) 'Recipient joined unexpectedly'
-Write-Host 'Recipient is not joined: PASS' -ForegroundColor Green
+# Both peers must publish DH public keys; the recipient may then hide
+# the room while remaining JOINED. A never-joined/offline peer cannot be sent
+# new encrypted messages in this secure-epoch protocol.
+Post "/api/rooms/$id/join" $b @{} | Out-Null
+$pubA = (& '.\build\hyro_room_public_keygen.exe').Trim()
+$pubB = (& '.\build\hyro_room_public_keygen.exe').Trim()
+Must ($pubA.Length -eq 768 -and $pubB.Length -eq 768) 'DH public key generation failed'
+Post "/api/rooms/$id/dh/public-key" $a @{public_key_hex=$pubA} | Out-Null
+Post "/api/rooms/$id/dh/public-key" $b @{public_key_hex=$pubB} | Out-Null
+$epoch = (Get "/api/rooms/$id/session" $a).session.epoch
+Must ((Get "/api/rooms/$id/session" $a).session.both_keys_published) 'DH keys are not ready'
+Write-Host 'Both DH public keys ready; recipient can leave chat hidden: PASS' -ForegroundColor Green
 
 $packet = [byte[]](0, 11, 22, 33, 44, 0, 255, 19)
 $b64 = [Convert]::ToBase64String($packet)
 $packetId = [guid]::NewGuid().ToString()
-$body = @{packet_id=$packetId;index=0;total=1;ciphertext_base64=$b64}
+$body = @{packet_id=$packetId;epoch=$epoch;index=0;total=1;ciphertext_base64=$b64}
 $submitted = WaitReady { Post "/api/rooms/$id/fragments" $a $body }
-Must ($submitted.status -eq 'submitted_to_transport') 'Sender failed while recipient absent'
-Write-Host 'Sender submitted while recipient absent: PASS' -ForegroundColor Green
+Must ($submitted.status -eq 'broker_confirmed') 'Sender failed while recipient chat hidden'
+Write-Host 'Sender submitted while recipient chat hidden: PASS' -ForegroundColor Green
 Start-Sleep -Milliseconds 300
-Post "/api/rooms/$id/join" $b @{} | Out-Null
 $delivered = $null
 $lastStatus = "not_requested"
 $lastCount = 0
@@ -71,7 +79,7 @@ if ($null -eq $delivered) {
     throw 'Recipient could not fetch queued fragment; check RabbitMQ connection and server log'
 }
 Must ($delivered.ciphertext_base64 -eq $b64) 'Queued ciphertext bytes changed'
-Write-Host 'Recipient joined later and received identical bytes: PASS' -ForegroundColor Green
+Write-Host 'Hidden recipient received identical bytes: PASS' -ForegroundColor Green
 $ack = Post "/api/rooms/$id/fragments/$($delivered.receipt_id)/ack" $b @{}
 Must ($ack.status -eq 'acknowledged') 'ACK failed'
 Post "/api/rooms/$id/close" $a @{} | Out-Null

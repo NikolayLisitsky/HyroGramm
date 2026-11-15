@@ -107,6 +107,8 @@ private:
     void archiveActiveKey();
     void discardUndecryptable();
     void fetchPeerKey();
+    void refreshKeyUi();
+    [[nodiscard]] bool canSendSecurely() const;
     void pollFragments();
     void receiveFragment(const QJsonObject& fragment);
     void acknowledge(const QString& receipt);
@@ -144,6 +146,9 @@ private:
     // the peer can send even when this room is not the current view.
     QHash<QString, QSharedPointer<ChatCrypto>> roomCrypto_;
     QHash<QString, QString> roomEpoch_;
+    // DH keys can be used after both participants publish in the current epoch.
+    // No manual peer authentication is asserted.
+    bool bothKeysReady_ = false;
     QHash<QString, QList<PreviousKey>> previousRoomKeys_;
     QHash<QString, QSet<QString>> undecryptablePackets_;
     QSet<QString> publishedRoomKeys_;

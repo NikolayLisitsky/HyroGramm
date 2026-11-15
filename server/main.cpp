@@ -4,6 +4,7 @@
 #include "ContactStore.h"
 #include "RoomStore.h"
 #include "RoomSessions.h"
+#include "RequestLimiter.h"
 #include "RoomProtocol.h"
 #include "DiffieHellman.h"
 #ifdef HYROGRAMM_ENABLE_RABBITMQ
@@ -12,6 +13,7 @@
 #endif
 
 #include <QCoreApplication>
+#include <QDateTime>
 #include <QHostAddress>
 #include <QHttpServer>
 #include <QHttpServerRequest>
@@ -208,13 +210,21 @@ int main(int argc, char* argv[]) {
     // Always spend the same PBKDF2 verification on an unknown login to reduce account enumeration via timing.
     const QByteArray dummyHash = hyro::server::makePasswordHash(QStringLiteral("dummy-password-for-timing"));
     QHttpServer http;
+    hyro::server::RequestLimiter authLimiter;
+    auto authAllowed = [&authLimiter](const QHttpServerRequest& request,
+                                     const QString& operation, int maxRequests) {
+        return authLimiter.admit(operation, request.remoteAddress().toString(),
+                                 QDateTime::currentMSecsSinceEpoch(), maxRequests, 60000);
+    };
     http.route("/health", []() {
         return QJsonObject{{"service", "HyroGrammServer"}, {"status", "ok"},
-                           {"version", "0.6.3"}};
+                           {"version", "0.7.1"}};
     });
 
     http.route("/api/auth/register", QHttpServerRequest::Method::Post,
-               [&store](const QHttpServerRequest& request) -> QHttpServerResponse {
+               [&store, &authAllowed](const QHttpServerRequest& request) -> QHttpServerResponse {
+        if (!authAllowed(request, QStringLiteral("register"), 20))
+            return errorResponse("Too many registration requests", Status::TooManyRequests);
         QString login, password;
         if (!parseCredentials(request, &login, &password)) {
             return errorResponse("Expected JSON object with login and password", Status::BadRequest);
@@ -238,7 +248,9 @@ int main(int argc, char* argv[]) {
     });
 
     http.route("/api/auth/login", QHttpServerRequest::Method::Post,
-               [&store, dummyHash](const QHttpServerRequest& request) -> QHttpServerResponse {
+               [&store, dummyHash, &authAllowed](const QHttpServerRequest& request) -> QHttpServerResponse {
+        if (!authAllowed(request, QStringLiteral("login"), 30))
+            return errorResponse("Too many login requests", Status::TooManyRequests);
         QString login, password;
         if (!parseCredentials(request, &login, &password))
             return errorResponse("Expected JSON object with login and password", Status::BadRequest);
@@ -603,15 +615,17 @@ int main(int argc, char* argv[]) {
         if (check != Status::Ok) return roomError(check);
         Account me;
         if (!authenticated(request, store, &me)) return roomError(Status::Unauthorized);
-        if (!roomSessions.isJoined(room, me.id, bearerDigest(request)))
-            return errorResponse("Join room before sending", Status::Conflict);
+        if (!roomSessions.keysReady(room, me.id, bearerDigest(request)))
+            return errorResponse("Both participants must complete DH exchange before sending", Status::Forbidden);
         if (!broker || !broker->ready())
             return errorResponse("RabbitMQ unavailable", Status::ServiceUnavailable);
         if (!request.value("content-type").toLower().startsWith("application/json"))
             return errorResponse("Expected JSON", Status::BadRequest);
         hyro::server::FragmentInput fragment;
         if (!hyro::server::decodeFragmentInput(request.body(), &fragment))
-            return errorResponse("Invalid packet_id, index, total or ciphertext_base64", Status::BadRequest);
+            return errorResponse("Invalid packet_id, index, total, epoch or ciphertext_base64", Status::BadRequest);
+        if (!roomSessions.isCurrentEpoch(room, me.id, bearerDigest(request), fragment.epoch))
+            return errorResponse("Stale DH epoch", Status::Conflict);
         const qint64 recipient = me.id == room.creatorId ? room.peerId : room.creatorId;
         if (broker->isCancelled(room.id, recipient, fragment.packetId))
             return errorResponse("Packet already cancelled", Status::Conflict);
@@ -708,8 +722,8 @@ int main(int argc, char* argv[]) {
         if (check != Status::Ok) return roomError(check);
         Account me;
         if (!authenticated(request, store, &me)) return roomError(Status::Unauthorized);
-        if (!roomSessions.isJoined(room, me.id, bearerDigest(request)))
-            return errorResponse("Join room before receiving", Status::Conflict);
+        if (!roomSessions.keysReady(room, me.id, bearerDigest(request)))
+            return errorResponse("Both participants must complete DH exchange before receiving", Status::Forbidden);
         if (!broker || !broker->ready())
             return errorResponse("RabbitMQ unavailable", Status::ServiceUnavailable);
         const QJsonArray cancelled = broker->cancellations(room.id, me.id);

@@ -165,7 +165,8 @@ void MainWindow::buildUi() {
     form->addWidget(authButton_);
     authOuter->addWidget(authForm, 0, Qt::AlignHCenter);
     auto* authWarning = new QLabel(QStringLiteral(
-        "Только localhost. DH пока без проверки подлинности собеседника; не используйте для реальных секретов."));
+        "До проверки DH по независимому каналу сообщения и файлы заблокированы. "
+        "Транспорт пока работает только на localhost."));
     authWarning->setWordWrap(true);
     authWarning->setAlignment(Qt::AlignCenter);
     authOuter->addSpacing(20);
@@ -298,7 +299,8 @@ void MainWindow::buildUi() {
     keyStatus_->setWordWrap(true);
     rightLayout->addWidget(keyStatus_);
     auto* caution = new QLabel(QStringLiteral(
-        "⚠ DH-ключ собеседника не аутентифицирован. Демо исключительно для localhost."));
+        "⚠ DH согласован автоматически, но личность собеседника не проверена. "
+        "Код сверху можно сравнить по независимому каналу, если нужна защита от подмены."));
     caution->setWordWrap(true);
     caution->setStyleSheet(QStringLiteral("color: #ffcf85; font-weight: 600;"));
     rightLayout->addWidget(caution);
@@ -497,6 +499,7 @@ void MainWindow::logout() {
     // Local plaintext history and keys are scoped to this login only.
     roomCrypto_.clear();
     roomEpoch_.clear();
+    bothKeysReady_ = false;
     previousRoomKeys_.clear();
     undecryptablePackets_.clear();
     publishedRoomKeys_.clear();
@@ -779,6 +782,7 @@ void MainWindow::setContactAvailability(bool active) {
         previousRoomKeys_.remove(roomId_);
         publishedRoomKeys_.remove(roomId_);
         roomEpoch_.remove(roomId_);
+        bothKeysReady_ = false;
         crypto_ = QSharedPointer<ChatCrypto>::create();
         sessionEpoch_.clear();
         keyStatus_->setText(QStringLiteral(
@@ -791,7 +795,7 @@ void MainWindow::setContactAvailability(bool active) {
         notice(QStringLiteral("Контакт удалён: доступ к переписке заблокирован."), true);
     } else {
         keyStatus_->setText(QStringLiteral("Контакт восстановлен. Подключаем новый DH-сеанс…"));
-        compose_->setEnabled(true);
+        compose_->setEnabled(false);
         closeButton_->setEnabled(true);
         joinActiveRoom(roomVersion_);
     }
@@ -860,6 +864,7 @@ void MainWindow::resetRoomState() {
     roomCreator_.clear();
     roomPeer_.clear();
     sessionEpoch_.clear();
+    bothKeysReady_ = false;
     crypto_ = QSharedPointer<ChatCrypto>::create();
     packets_.clear();
     completed_.clear();
@@ -886,7 +891,7 @@ void MainWindow::resetRoomState() {
     chat_->clear();  // Clear only the view; roomHistory_ remains untouched.
     sendButton_->setEnabled(false);
     attachButton_->setEnabled(false);
-    compose_->setEnabled(true);
+    compose_->setEnabled(false);
     closeButton_->setEnabled(false);
     discardButton_->setEnabled(false);
 }
@@ -958,6 +963,7 @@ void MainWindow::openRoom(const QJsonObject& room) {
         roomCrypto_.insert(nextId, crypto_);
     }
     sessionEpoch_ = roomEpoch_.value(nextId);
+    bothKeysReady_ = false;
     packets_ = roomPackets_.take(nextId);
     completed_ = roomCompleted_.take(nextId);
     // Recover chunks already acknowledged to RabbitMQ, with authenticated
@@ -999,6 +1005,9 @@ void MainWindow::openRoom(const QJsonObject& room) {
     }
     discardButton_->setEnabled(!undecryptablePackets_.value(roomId_).isEmpty());
     keyStatus_->setText(QStringLiteral("Проверяем DH-сеанс комнаты…"));
+    sendButton_->setEnabled(false);
+    attachButton_->setEnabled(false);
+    compose_->setEnabled(false);
     closeButton_->setEnabled(contactActive_);
     if (!contactActive_) {
         keyStatus_->setText(QStringLiteral(
@@ -1039,14 +1048,15 @@ void MainWindow::joinActiveRoom(quint64 version) {
         }
         sessionEpoch_ = actualEpoch;
         roomEpoch_.insert(roomId_, sessionEpoch_);
+        const QJsonObject session = response.data.value("session").toObject();
+        bothKeysReady_ = session.value("both_keys_published").toBool();
         if (crypto_->ready()) {
-            keyStatus_->setText(QStringLiteral("Сеансовый ключ сохранён для этой комнаты. "
-                                               "Собеседник может не открывать чат."));
-            sendButton_->setEnabled(true);
-            attachButton_->setEnabled(true);
-            showStagedProgress();
-            tryStartReadyPacket();  // fully staged packet after a room re-open
-            pollFragments();
+            refreshKeyUi();
+            if (canSendSecurely()) {
+                showStagedProgress();
+                tryStartReadyPacket();
+                pollFragments();
+            }
         } else if (publishedRoomKeys_.contains(roomId_)) {
             keyStatus_->setText(QStringLiteral("Ожидание DH-ключа второго участника…"));
             fetchPeerKey();
@@ -1064,6 +1074,7 @@ void MainWindow::publishOwnKey() {
     const QString publishingRoom = roomId_;
     try {
         const QString pub = crypto_->startExchange();
+        bothKeysReady_ = false;
         publishedRoomKeys_.insert(publishingRoom); // also marks in-flight publishes
         keyStatus_->setText(QStringLiteral("Ожидание DH-ключа второго участника…"));
         api_.post(roomPath(QStringLiteral("/dh/public-key")),
@@ -1107,6 +1118,7 @@ void MainWindow::rotateLocalKeys(const QString& epoch) {
     sessionEpoch_ = epoch;
     roomEpoch_.insert(roomId_, epoch);
     publishedRoomKeys_.remove(roomId_);
+    bothKeysReady_ = false;
     // The old key must survive to verify still-queued ciphertext.
     // Do not reset completed IDs: replays may arrive after a rotation.
     outbound_.clear();
@@ -1122,7 +1134,7 @@ void MainWindow::rotateLocalKeys(const QString& epoch) {
     sessionBusy_ = false;
     sendButton_->setEnabled(false);
     attachButton_->setEnabled(false);
-    compose_->setEnabled(true);
+    compose_->setEnabled(false);
     appendMessage(QStringLiteral("Система"),
                   QStringLiteral("DH-сеанс обновлён. Предыдущий ключ временно сохранён "
                                  "для запоздавших сообщений; создаётся новый сеансовый ключ."), false);
@@ -1157,8 +1169,20 @@ void MainWindow::checkSession() {
             rotateLocalKeys(epoch);
             return;
         }
+        bothKeysReady_ = session.value("both_keys_published").toBool();
+        // A missing peer DH key or epoch rotation must stop an in-progress send.
+        if (sending_ && !bothKeysReady_) {
+            cancelOutboundTransfer();
+            notice(QStringLiteral("DH-сеанс больше не готов. Отправка остановлена."), true);
+        }
         if (!keyPublishing_ && !crypto_->ready()) fetchPeerKey();
-        else if (crypto_->ready()) pollFragments();
+        else if (crypto_->ready()) {
+            refreshKeyUi();
+            if (canSendSecurely()) {
+                tryStartReadyPacket();
+                pollFragments();
+            }
+        }
     });
 }
 
@@ -1181,24 +1205,43 @@ void MainWindow::fetchPeerKey() {
         try {
             const QByteArray expected = ChatCrypto::expectedContext(
                 roomId_, roomCreator_, roomPeer_, options_);
+            if (sessionEpoch_.isEmpty() || QUuid(sessionEpoch_).isNull())
+                throw std::runtime_error("DH session epoch is missing");
             crypto_->finishExchange(idFrom(response.data, "public_key_hex"),
-                                   idFrom(response.data, "key_context").toUtf8(), expected);
-            keyStatus_->setText(QStringLiteral("Сеансовый ключ готов • SHA-256 DH-ключа собеседника: %1. "
-                                               "Сверьте отпечаток вне чата! (личность пока не проверена)")
-                                    .arg(crypto_->peerFingerprint()));
-            sendButton_->setEnabled(true);
-            attachButton_->setEnabled(true);
+                                   idFrom(response.data, "key_context").toUtf8(), expected,
+                                   sessionEpoch_.toUtf8());
+            // The server only provides the peer key after BOTH public keys exist.
+            // Peer identity remains UNAUTHENTICATED without independent comparison.
+            bothKeysReady_ = true;
+            refreshKeyUi();
             appendMessage(QStringLiteral("Система"),
-                          QStringLiteral("DH завершён. Данные шифруются на этом компьютере, "
-                                         "но личность второго участника не проверена."), false);
+                          QStringLiteral("DH-сеанс согласован. Сообщения и файлы доступны. "
+                                         "Личность собеседника не проверена; код DH показан сверху."), false);
             showStagedProgress();
-            tryStartReadyPacket();  // resume any fully staged local encrypted packet
+            tryStartReadyPacket();
             pollFragments();
         } catch (const std::exception& e) {
             keyStatus_->setText(QStringLiteral("Ошибка согласования ключа."));
             notice(QString::fromUtf8(e.what()), true);
         }
     });
+}
+
+bool MainWindow::canSendSecurely() const {
+    return contactActive_ && !roomId_.isEmpty() && crypto_ && crypto_->ready() &&
+           !sessionEpoch_.isEmpty() && bothKeysReady_;
+}
+
+void MainWindow::refreshKeyUi() {
+    const bool ready = crypto_ && crypto_->ready() && !sessionEpoch_.isEmpty();
+    if (ready && contactActive_) {
+        keyStatus_->setText(QStringLiteral(
+            "DH-код: %1 • сеанс %2 • личность собеседника НЕ проверена")
+            .arg(crypto_->verificationCode(), sessionEpoch_.left(8)));
+    }
+    sendButton_->setEnabled(canSendSecurely() && !sending_);
+    attachButton_->setEnabled(canSendSecurely() && !sending_);
+    compose_->setEnabled(canSendSecurely() && !sending_);
 }
 
 void MainWindow::closeRoom() {
@@ -1218,8 +1261,8 @@ void MainWindow::closeRoom() {
         leaving_ = false;
         if (!response.ok()) {
             closeButton_->setEnabled(true);
-            sendButton_->setEnabled(crypto_->ready() && !sending_);
-            attachButton_->setEnabled(crypto_->ready() && !sending_);
+            sendButton_->setEnabled(canSendSecurely() && !sending_);
+            attachButton_->setEnabled(canSendSecurely() && !sending_);
             notice(response.error, true);
             return;
         }
@@ -1369,7 +1412,7 @@ bool MainWindow::appendAttachmentMessage(const QString& who, const AttachmentPay
 }
 
 void MainWindow::sendMessage() {
-    if (!crypto_->ready() || !contactActive_ || sending_ || roomId_.isEmpty()) return;
+    if (!canSendSecurely() || sending_) return;
     if (!stagedAttachmentPath_.isEmpty()) {
         sendSelectedFile(); // the current text becomes the attachment caption
         return;
@@ -1412,7 +1455,7 @@ void MainWindow::clearStagedAttachment() {
 }
 
 void MainWindow::attachFile() {
-    if (roomId_.isEmpty() || !contactActive_ || !crypto_->ready() || sending_) return;
+    if (!canSendSecurely() || sending_) return;
     const QString path = QFileDialog::getOpenFileName(this, QStringLiteral("Прикрепить файл (до 50 МиБ)"));
     if (path.isEmpty()) return;
     const QFileInfo info(path);
@@ -1436,10 +1479,10 @@ void MainWindow::attachFile() {
 }
 
 void MainWindow::updateSendingUi(bool active) {
-    sendButton_->setEnabled(!active && !roomId_.isEmpty() && contactActive_ && crypto_->ready());
-    attachButton_->setEnabled(!active && !roomId_.isEmpty() && contactActive_ && crypto_->ready());
+    sendButton_->setEnabled(!active && canSendSecurely());
+    attachButton_->setEnabled(!active && canSendSecurely());
     removeFileButton_->setEnabled(!active);
-    compose_->setEnabled(!active && contactActive_);
+    compose_->setEnabled(!active && canSendSecurely());
     if (cancelSendButton_) cancelSendButton_->setVisible(active);
 }
 
@@ -1594,7 +1637,7 @@ void MainWindow::discardInboundTransfer() {
 }
 
 void MainWindow::sendSelectedFile() {
-    if (!crypto_->ready() || !contactActive_ || sending_ || roomId_.isEmpty() || stagedAttachmentPath_.isEmpty()) return;
+    if (!canSendSecurely() || sending_ || stagedAttachmentPath_.isEmpty()) return;
     const QFileInfo info(stagedAttachmentPath_);
     if (!info.isFile() || !info.isReadable() || info.size() != stagedAttachmentSize_ ||
         info.lastModified() != stagedAttachmentModified_ ||
@@ -1725,7 +1768,11 @@ void MainWindow::sendSelectedFile() {
 }
 
 void MainWindow::sendNextFragment() {
-    if (!sending_ || roomId_.isEmpty() || !contactActive_ || preparationWatcher_) return;
+    if (!sending_ || preparationWatcher_) return;
+    if (!canSendSecurely()) {
+        cancelOutboundTransfer();
+        return;
+    }
     if (outboundIndex_ >= outbound_.size()) {
         sending_ = false;
         updateSendingUi(false);
@@ -1751,7 +1798,9 @@ void MainWindow::sendNextFragment() {
     }
     const quint64 version = roomVersion_;
     const quint64 generation = outboundGeneration_;
-    api_.post(roomPath(QStringLiteral("/fragments")), outbound_.at(outboundIndex_),
+    QJsonObject fragment = outbound_.at(outboundIndex_);
+    fragment.insert(QStringLiteral("epoch"), sessionEpoch_);
+    api_.post(roomPath(QStringLiteral("/fragments")), fragment,
               [this, version, generation](const ApiResponse& response) {
         if (version != roomVersion_ || generation != outboundGeneration_ || !sending_) return;
         const QString status = idFrom(response.data, "status");
@@ -1803,7 +1852,7 @@ void MainWindow::sendNextFragment() {
 void MainWindow::pollFragments() {
     // Pause is per packet. Other encrypted packets continue arriving.
     // Pausing skips decryption only; each staged chunk is still ACKed.
-    if (pollBusy_ || roomId_.isEmpty() || !contactActive_ || !crypto_->ready()) return;
+    if (pollBusy_ || !canSendSecurely()) return;
     pollBusy_ = true;
     const quint64 version = roomVersion_;
     api_.get(roomPath(QStringLiteral("/fragments")), [this, version](const ApiResponse& response) {
@@ -1829,7 +1878,7 @@ void MainWindow::pollFragments() {
         // Do not spin on duplicates or deliberately paused fragments.
         if (afterBytes > beforeBytes && !packets_.isEmpty()) {
             QTimer::singleShot(300, this, [this, version] {
-                if (roomVersion_ == version && !pollBusy_ && crypto_->ready())
+                if (roomVersion_ == version && !pollBusy_ && canSendSecurely())
                     pollFragments();
             });
         }
@@ -1875,7 +1924,7 @@ void MainWindow::processAckQueue() {
 }
 
 void MainWindow::receiveFragment(const QJsonObject& obj) {
-    if (!crypto_->ready()) return;
+    if (!canSendSecurely()) return;
     const QString id = idFrom(obj, "packet_id");
     const QString receipt = idFrom(obj, "receipt_id");
     const QString sender = idFrom(obj, "sender_id");
@@ -1962,7 +2011,7 @@ void MainWindow::showStagedProgress() {
 }
 
 void MainWindow::tryStartReadyPacket() {
-    if (receiveWatcher_ || roomId_.isEmpty() || !crypto_->ready()) return;
+    if (receiveWatcher_ || !canSendSecurely()) return;
     QString packetId;
     QByteArray packet;
     for (auto it = packets_.cbegin(); it != packets_.cend(); ++it) {

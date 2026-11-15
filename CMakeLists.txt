@@ -1,5 +1,5 @@
 cmake_minimum_required(VERSION 3.24)
-project(HyroGramm VERSION 0.6.3 LANGUAGES CXX)
+project(HyroGramm VERSION 0.7.1 LANGUAGES CXX)
 
 set(CMAKE_CXX_STANDARD 20)
 set(CMAKE_CXX_STANDARD_REQUIRED ON)
@@ -112,6 +112,11 @@ if(HYROGRAMM_BUILD_APPS)
             target_include_directories(hyro_auth_security_tests PRIVATE server/include)
             target_link_libraries(hyro_auth_security_tests PRIVATE Qt6::Core HyroCrypto)
             add_test(NAME HyroAuthSecurityTest COMMAND hyro_auth_security_tests)
+
+            add_executable(hyro_request_limiter_tests server/tests/request_limiter_tests.cpp)
+            target_include_directories(hyro_request_limiter_tests PRIVATE server/include)
+            target_link_libraries(hyro_request_limiter_tests PRIVATE Qt6::Core)
+            add_test(NAME HyroRequestLimiterTest COMMAND hyro_request_limiter_tests)
 
             add_executable(hyro_contact_rules_tests server/tests/contact_rules_tests.cpp)
             target_include_directories(hyro_contact_rules_tests PRIVATE server/include)

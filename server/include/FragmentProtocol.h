@@ -15,6 +15,7 @@ namespace hyro::server {
 // never has the session key and cannot read or validate its HMAC.
 struct FragmentInput {
     QString packetId;
+    QString epoch;
     int index = -1;
     int total = 0;
     QByteArray ciphertext;
@@ -26,6 +27,9 @@ inline bool decodeFragmentInput(const QByteArray& body, FragmentInput* out) {
     if (!doc.isObject()) return false;
     const QJsonObject o = doc.object();
     const QString id = o.value(QStringLiteral("packet_id")).toString();
+    const QString epoch = o.value(QStringLiteral("epoch")).toString();
+    const QUuid uuid(epoch);
+    if (uuid.isNull() || uuid.toString(QUuid::WithoutBraces) != epoch) return false;
     const QJsonValue idx = o.value(QStringLiteral("index"));
     const QJsonValue count = o.value(QStringLiteral("total"));
     if (QUuid(id).isNull() || !idx.isDouble() || !count.isDouble()) return false;
@@ -39,6 +43,7 @@ inline bool decodeFragmentInput(const QByteArray& body, FragmentInput* out) {
     const QByteArray decoded = QByteArray::fromBase64(encoded);
     if (decoded.isEmpty() || decoded.size() > 64 * 1024 || decoded.toBase64() != encoded) return false;
     out->packetId = QUuid(id).toString(QUuid::WithoutBraces);
+    out->epoch = epoch;
     out->index = i;
     out->total = n;
     out->ciphertext = decoded;
@@ -48,6 +53,7 @@ inline bool decodeFragmentInput(const QByteArray& body, FragmentInput* out) {
 inline QByteArray makeFragmentEnvelope(const FragmentInput& fragment, qint64 senderId) {
     const QJsonObject o{
         {QStringLiteral("packet_id"), fragment.packetId},
+        {QStringLiteral("epoch"), fragment.epoch},
         {QStringLiteral("index"), fragment.index},
         {QStringLiteral("total"), fragment.total},
         {QStringLiteral("sender_id"), QString::number(senderId)},

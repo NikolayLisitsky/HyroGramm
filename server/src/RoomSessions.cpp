@@ -64,6 +64,22 @@ RoomSessionResult RoomSessions::publish(const RoomInfo& room, qint64 userId,
     return RoomSessionResult::Done;
 }
 
+bool RoomSessions::keysReady(const RoomInfo& room, qint64 userId,
+                             const QByteArray& tokenDigest) const {
+    const auto it = states_.constFind(room.id);
+    return isJoined(room, userId, tokenDigest) && it != states_.cend() &&
+           !it->creatorDigest.isEmpty() && !it->peerDigest.isEmpty() &&
+           !it->creatorKey.isEmpty() && !it->peerKey.isEmpty();
+}
+
+bool RoomSessions::isCurrentEpoch(const RoomInfo& room, qint64 userId,
+                                  const QByteArray& tokenDigest,
+                                  const QString& epoch) const {
+    const auto it = states_.constFind(room.id);
+    return isJoined(room, userId, tokenDigest) && it != states_.cend() &&
+           !epoch.isEmpty() && it->epoch == epoch;
+}
+
 bool RoomSessions::isJoined(const RoomInfo& room, qint64 userId,
                             const QByteArray& tokenDigest) const {
     const auto it = states_.constFind(room.id);

@@ -25,6 +25,8 @@ void roundTrip(const RoomOptions& opts, const QString& text) {
     bob.finishExchange(pubA, context, context);
     check(alice.ready() && bob.ready(), "DH not ready");
     check(!alice.peerFingerprint().isEmpty(), "missing fingerprint");
+    check(alice.verificationCode() == bob.verificationCode(), "peer verification code differs");
+    check(alice.verificationCode().size() == 19, "unexpected verification code format");
     const QByteArray packet = alice.sealText(text, opts);
     check(bob.openText(packet, opts) == text, "encrypted text mismatch");
 
@@ -61,6 +63,26 @@ void roundTrip(const RoomOptions& opts, const QString& text) {
     check(!alice.ready() && !bob.ready(), "key reset failed");
 }
 
+void authenticatedTranscriptAndEpoch() {
+    const RoomOptions opts{"Camellia", "CTR", "PKCS7"};
+    const auto context = ChatCrypto::expectedContext("72", "11", "15", opts);
+    ChatCrypto a, b, c;
+    const QString pa = a.startExchange();
+    const QString pb = b.startExchange();
+    (void)c.startExchange();
+    a.finishExchange(pb, context, context, "epoch-1");
+    b.finishExchange(pa, context, context, "epoch-1");
+    check(a.verificationCode() == b.verificationCode(), "SAS differs in same epoch");
+    c.finishExchange(pb, context, context, "epoch-2");
+    check(c.verificationCode() != a.verificationCode(), "SAS must bind DH keys and epoch");
+    check(a.openText(b.sealText("same epoch", opts), opts) == "same epoch",
+          "cannot exchange messages after epoch binding");
+    bool mismatch = false;
+    try { (void)c.openText(a.sealText("secret", opts), opts); }
+    catch (...) { mismatch = true; }
+    check(mismatch, "different DH/epoch accepted a packet");
+}
+
 // A packet queued before a DH rotation cannot be opened with the newer key,
 // but remains valid under the original generation if it is still in memory.
 void delayedPacketFromPriorDhGeneration() {
@@ -95,8 +117,9 @@ int main(int argc, char** argv) {
         roundTrip({"RC6","CTR","Zeros"}, QString(45000, QChar(u'Я')));
         roundTrip({"Camellia","OFB","ANSI_X923"}, QStringLiteral("Hello!"));
         delayedPacketFromPriorDhGeneration();
+        authenticatedTranscriptAndEpoch();
         std::cout << "Chat client DH, context, authenticated message, fragmentation and tamper: PASS\n";
-        std::cout << "Note: authenticated peer identity is not implemented.\n";
+        std::cout << "Identity requires independent comparison of BOTH peers' verification codes.\n";
         return 0;
     } catch (const std::exception& e) {
         std::cerr << "Chat crypto test FAILED: " << e.what() << '\n';

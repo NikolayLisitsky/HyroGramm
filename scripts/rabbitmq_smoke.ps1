@@ -30,11 +30,25 @@ function Get($path, $who) {
 function WaitReady([scriptblock]$action, [string]$description) {
     for ($i = 0; $i -lt 50; $i++) {
         $result = & $action
-        if ($result.status -ne 'queue_initializing') { return $result }
+        if ($result.status -eq 'broker_confirmed') { return $result }
         Start-Sleep -Milliseconds 150
     }
     throw "Queue initialization timeout: $description"
 }
+
+# For protocol tests only: simulate the two users' explicit confirmation via API.
+# This does NOT prove they compared SAS; the GUI requires a separate voice/in-person check.
+function ConfirmDhForTest($roomId, $firstUser, $secondUser) {
+    $pubA = (& '.\build\hyro_room_public_keygen.exe').Trim()
+    $pubB = (& '.\build\hyro_room_public_keygen.exe').Trim()
+    Must ($LASTEXITCODE -eq 0 -and $pubA.Length -eq 768 -and $pubB.Length -eq 768) 'DH keygen failed'
+    Post "/api/rooms/$roomId/dh/public-key" $firstUser @{public_key_hex=$pubA} | Out-Null
+    Post "/api/rooms/$roomId/dh/public-key" $secondUser @{public_key_hex=$pubB} | Out-Null
+    $epoch = (Get "/api/rooms/$roomId/session" $firstUser).session.epoch
+    Must ((Get "/api/rooms/$roomId/session" $firstUser).session.both_keys_published) 'DH public keys not ready'
+    return $epoch
+}
+
 
 $alice = NewUser 'mq_a_'
 $bob = NewUser 'mq_b_'
@@ -46,19 +60,22 @@ $room = Post '/api/rooms' $alice @{contact_login=$bob.name;cipher='RC6';mode='CB
 $id = $room.room_id
 Post "/api/rooms/$id/join" $alice @{} | Out-Null
 Post "/api/rooms/$id/join" $bob @{} | Out-Null
+$epoch = ConfirmDhForTest $id $alice $bob
 Write-Host 'Contact, room, both participants joined: PASS' -ForegroundColor Green
+
+
 
 $packetId = [guid]::NewGuid().ToString()
 $fragment = [byte[]](0,1,2,3,42,255,99,0,12)
 $b64 = [Convert]::ToBase64String($fragment)
-$body = @{packet_id=$packetId;index=0;total=1;ciphertext_base64=$b64}
+$body = @{packet_id=$packetId;epoch=$epoch;index=0;total=1;ciphertext_base64=$b64}
 ExpectStatus 401 { Invoke-RestMethod "$base/api/rooms/$id/fragments" -Method Post -ContentType 'application/json' -Body (Json $body) }
 ExpectStatus 404 { Post "/api/rooms/$id/fragments" $other $body }
-ExpectStatus 400 { Post "/api/rooms/$id/fragments" $alice @{packet_id=$packetId;index=2;total=1;ciphertext_base64=$b64} }
+ExpectStatus 400 { Post "/api/rooms/$id/fragments" $alice @{packet_id=$packetId;epoch=$epoch;index=2;total=1;ciphertext_base64=$b64} }
 Write-Host 'Authorization and fragment validation: PASS' -ForegroundColor Green
 
 $sent = WaitReady { Post "/api/rooms/$id/fragments" $alice $body } 'publisher'
-Must ($sent.status -eq 'submitted_to_transport') 'Publish did not submit to AMQP'
+Must ($sent.status -eq 'broker_confirmed') 'Publish did not submit to AMQP'
 Write-Host 'Server producer accepted opaque ciphertext fragment: PASS' -ForegroundColor Green
 
 $received = $null
