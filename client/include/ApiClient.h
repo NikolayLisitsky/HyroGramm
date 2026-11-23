@@ -20,6 +20,8 @@ public:
     using Callback = std::function<void(const ApiResponse&)>;
 
     explicit ApiClient(QObject* parent = nullptr);
+    [[nodiscard]] QString baseUrl() const { return baseUrl_; }
+    [[nodiscard]] QString configurationError() const { return configurationError_; }
     void setToken(const QString& token) { token_ = token.toUtf8(); }
     void clearToken() { token_.fill('\0'); token_.clear(); }
     [[nodiscard]] bool authenticated() const { return !token_.isEmpty(); }
@@ -32,6 +34,8 @@ private:
     void request(const QByteArray& method, const QString& path,
                  const QJsonObject* body, Callback callback);
     QNetworkAccessManager manager_;
+    QString baseUrl_ = QStringLiteral("http://127.0.0.1:8080");
+    QString configurationError_;
     QByteArray token_;
 };
 

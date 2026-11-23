@@ -92,3 +92,13 @@ local SQLite so they survive application restarts.
 After building and starting server 0.6.3, run
 `powershell -ExecutionPolicy Bypass -File .\scripts\contact_restore_smoke.ps1`.
 See `docs/25_stage12_4_contacts_restore.md`.
+
+
+## Stage 13.5 — Tailscale network (0.7.2)
+
+HONOR runs server/PostgreSQL/RabbitMQ; the second Windows PC runs a portable client.
+Server binds to localhost by default; set `HYRO_API_BIND_IP` to the HONOR Tailscale IPv4
+for an additional interface listener. On second PC set `HYRO_SERVER_URL` to
+`http://<HONOR-TS-IP>:8080`. Do **not** bind to 0.0.0.0 or allow public internet access.
+Create the portable client with `scripts/package_client13_5.ps1`.
+See `docs/28_stage13_5_tailscale_honor_server.md`.

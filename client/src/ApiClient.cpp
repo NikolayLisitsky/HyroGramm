@@ -1,5 +1,6 @@
 #include "ApiClient.h"
 
+#include <QHostAddress>
 #include <QJsonDocument>
 #include <QNetworkReply>
 #include <QNetworkRequest>
@@ -9,7 +10,35 @@
 
 namespace hyro::client {
 
-ApiClient::ApiClient(QObject* parent) : QObject(parent), manager_(this) {}
+ApiClient::ApiClient(QObject* parent) : QObject(parent), manager_(this) {
+    // Never send credentials over cleartext HTTP to arbitrary remote addresses.
+    // The only remote endpoint supported by this training client is a numeric
+    // Tailscale IPv4 address. The VPN must be connected before use.
+    const QString configured = qEnvironmentVariable("HYRO_SERVER_URL").trimmed();
+    if (configured.isEmpty()) return;
+
+    const QUrl parsed(configured, QUrl::StrictMode);
+    QHostAddress host;
+    const bool validHost = host.setAddress(parsed.host()) &&
+        host.protocol() == QAbstractSocket::IPv4Protocol &&
+        (host == QHostAddress::LocalHost ||
+         host.isInSubnet(QHostAddress(QStringLiteral("100.64.0.0")), 10));
+    const bool validUrl = parsed.isValid() &&
+        parsed.scheme() == QStringLiteral("http") &&
+        parsed.port() == 8080 &&
+        parsed.userInfo().isEmpty() &&
+        (parsed.path().isEmpty() || parsed.path() == QStringLiteral("/")) &&
+        !parsed.hasQuery() && !parsed.hasFragment() && validHost;
+
+    if (!validUrl) {
+        configurationError_ = QStringLiteral(
+            "HYRO_SERVER_URL должен иметь вид http://127.0.0.1:8080 "
+            "или http://100.x.y.z:8080 (Tailscale IPv4). Другие адреса "
+            "запрещены, чтобы не раскрывать токен через HTTP.");
+        return;
+    }
+    baseUrl_ = QStringLiteral("http://%1:8080").arg(host.toString());
+}
 
 void ApiClient::get(const QString& path, Callback callback) {
     request("GET", path, nullptr, std::move(callback));
@@ -23,13 +52,18 @@ void ApiClient::remove(const QString& path, Callback callback) {
 
 void ApiClient::request(const QByteArray& method, const QString& path,
                         const QJsonObject* body, Callback callback) {
-    // The current server binds only to localhost, without TLS.
-    // Do not transmit bearer tokens to a remote HTTP host.
+    if (!configurationError_.isEmpty()) {
+        callback(ApiResponse{0, {}, configurationError_});
+        return;
+    }
     if (!path.startsWith(u'/') || path.startsWith(QStringLiteral("//"))) {
         callback(ApiResponse{0, {}, QStringLiteral("Invalid API path")});
         return;
     }
-    QNetworkRequest request(QUrl(QStringLiteral("http://127.0.0.1:8080") + path));
+    QNetworkRequest request(QUrl(baseUrl_ + path));
+    // No redirects: never forward the bearer token to another origin.
+    request.setAttribute(QNetworkRequest::RedirectPolicyAttribute,
+                         static_cast<int>(QNetworkRequest::ManualRedirectPolicy));
     request.setTransferTimeout(12000);
     request.setRawHeader("Accept", "application/json");
     if (!token_.isEmpty()) request.setRawHeader("Authorization", "Bearer " + token_);

@@ -15,6 +15,7 @@
 #include <QCoreApplication>
 #include <QDateTime>
 #include <QHostAddress>
+#include <QNetworkInterface>
 #include <QHttpServer>
 #include <QHttpServerRequest>
 #include <QHttpServerResponse>
@@ -218,7 +219,7 @@ int main(int argc, char* argv[]) {
     };
     http.route("/health", []() {
         return QJsonObject{{"service", "HyroGrammServer"}, {"status", "ok"},
-                           {"version", "0.7.1"}};
+                           {"version", "0.7.2"}};
     });
 
     http.route("/api/auth/register", QHttpServerRequest::Method::Post,
@@ -781,12 +782,34 @@ int main(int argc, char* argv[]) {
         return QHttpServerResponse(QJsonObject{{"status", "closed"}});
     });
 
-    // Development only: no TLS, no rate limiting yet; keep localhost binding.
-    QTcpServer tcp;
-    if (!tcp.listen(QHostAddress::LocalHost, 8080) || !http.bind(&tcp)) {
-        qCritical() << "Cannot bind to 127.0.0.1:8080:" << tcp.errorString();
+    // Always retain the localhost listener for development on HONOR.
+    // Optional second listener binds to the exact Tailscale IPv4 address only:
+    // never expose the unaudited Qt HTTP API on 0.0.0.0 or the public LAN.
+    QTcpServer localTcp;
+    if (!localTcp.listen(QHostAddress::LocalHost, 8080) || !http.bind(&localTcp)) {
+        qCritical() << "Cannot bind to 127.0.0.1:8080:" << localTcp.errorString();
         return 1;
     }
-    qInfo() << "HyroGrammServer: PostgreSQL connected, auth/contacts/rooms/fragments API on http://127.0.0.1:8080";
+    const QString vpnIp = qEnvironmentVariable("HYRO_API_BIND_IP").trimmed();
+    QTcpServer vpnTcp;
+    if (!vpnIp.isEmpty()) {
+        QHostAddress vpnHost;
+        if (!vpnHost.setAddress(vpnIp) ||
+            vpnHost.protocol() != QAbstractSocket::IPv4Protocol ||
+            !vpnHost.isInSubnet(QHostAddress(QStringLiteral("100.64.0.0")), 10) ||
+            !QNetworkInterface::allAddresses().contains(vpnHost)) {
+            qCritical() << "HYRO_API_BIND_IP must be a Tailscale IPv4 address"
+                        << "currently assigned to this computer (100.64.0.0/10):" << vpnIp;
+            return 1;
+        }
+        if (!vpnTcp.listen(vpnHost, 8080) || !http.bind(&vpnTcp)) {
+            qCritical() << "Cannot bind to Tailscale address" << vpnIp
+                        << "on port 8080:" << vpnTcp.errorString();
+            return 1;
+        }
+        qInfo().noquote() << QStringLiteral("HyroGrammServer: Tailscale API http://%1:8080").arg(vpnIp);
+    }
+    qInfo() << "HyroGrammServer: local API http://127.0.0.1:8080"
+            << "(PostgreSQL and RabbitMQ remain local)";
     return app.exec();
 }

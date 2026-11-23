@@ -1,5 +1,5 @@
 cmake_minimum_required(VERSION 3.24)
-project(HyroGramm VERSION 0.7.1 LANGUAGES CXX)
+project(HyroGramm VERSION 0.7.2 LANGUAGES CXX)
 
 set(CMAKE_CXX_STANDARD 20)
 set(CMAKE_CXX_STANDARD_REQUIRED ON)
@@ -146,6 +146,14 @@ if(HYROGRAMM_BUILD_APPS)
         target_compile_definitions(HyroGrammClient PRIVATE NOMINMAX)
         target_link_libraries(HyroGrammClient PRIVATE
             Qt6::Core Qt6::Widgets Qt6::Network Qt6::Sql Qt6::Concurrent HyroCrypto)
+
+        if(HYROGRAMM_BUILD_TESTS AND BUILD_TESTING)
+            add_executable(hyro_network_endpoint_tests
+                client/tests/network_endpoint_tests.cpp client/src/ApiClient.cpp)
+            target_include_directories(hyro_network_endpoint_tests PRIVATE client/include)
+            target_link_libraries(hyro_network_endpoint_tests PRIVATE Qt6::Core Qt6::Network)
+            add_test(NAME HyroNetworkEndpointTest COMMAND hyro_network_endpoint_tests)
+        endif()
 
         if(HYROGRAMM_BUILD_TESTS AND BUILD_TESTING)
             add_executable(hyro_chat_crypto_tests

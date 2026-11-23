@@ -110,7 +110,7 @@ MainWindow::~MainWindow() {
 }
 
 void MainWindow::buildUi() {
-    setWindowTitle(QStringLiteral("HyroGramm • localhost prototype"));
+    setWindowTitle(QStringLiteral("HyroGramm • %1").arg(api_.baseUrl()));
     resize(1160, 760);
     setMinimumSize(880, 560);
     setStyleSheet(QStringLiteral(R"(
@@ -144,7 +144,7 @@ void MainWindow::buildUi() {
     brand->setObjectName(QStringLiteral("brand"));
     brand->setAlignment(Qt::AlignCenter);
     authOuter->addWidget(brand);
-    auto* subtitle = new QLabel(QStringLiteral("Учебный защищённый мессенджер • локальный сервер"));
+    auto* subtitle = new QLabel(QStringLiteral("Учебный защищённый мессенджер • %1").arg(api_.baseUrl()));
     subtitle->setAlignment(Qt::AlignCenter);
     authOuter->addWidget(subtitle);
     authOuter->addSpacing(25);
@@ -165,8 +165,11 @@ void MainWindow::buildUi() {
     form->addWidget(authButton_);
     authOuter->addWidget(authForm, 0, Qt::AlignHCenter);
     auto* authWarning = new QLabel(QStringLiteral(
-        "До проверки DH по независимому каналу сообщения и файлы заблокированы. "
-        "Транспорт пока работает только на localhost."));
+        "DH-обмен не подтверждает личность собеседника. "
+        "Подключение к удалённому серверу разрешено только через Tailscale VPN. "
+        "Проверяйте код DH независимо, если необходима защита от подмены ключей."));
+    if (!api_.configurationError().isEmpty())
+        authWarning->setText(api_.configurationError());
     authWarning->setWordWrap(true);
     authWarning->setAlignment(Qt::AlignCenter);
     authOuter->addSpacing(20);
@@ -382,7 +385,7 @@ void MainWindow::buildUi() {
     splitter->setStretchFactor(0, 0);
     splitter->setStretchFactor(1, 1);
     dashLayout->addWidget(splitter, 1);
-    statusLabel_ = new QLabel(QStringLiteral("Сервер: http://127.0.0.1:8080"));
+    statusLabel_ = new QLabel(QStringLiteral("Сервер: %1").arg(api_.baseUrl()));
     statusLabel_->setWordWrap(true);
     dashLayout->addWidget(statusLabel_);
     pages_->addWidget(dashboard);
