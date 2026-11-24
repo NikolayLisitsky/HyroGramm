@@ -64,7 +64,10 @@ void ApiClient::request(const QByteArray& method, const QString& path,
     // No redirects: never forward the bearer token to another origin.
     request.setAttribute(QNetworkRequest::RedirectPolicyAttribute,
                          static_cast<int>(QNetworkRequest::ManualRedirectPolicy));
-    request.setTransferTimeout(12000);
+    // A full ciphertext fragment can be slow over a relayed VPN connection.
+    // Qt transfer timeout measures inactivity, not total request duration.
+    const bool fragmentTransfer = path.endsWith(QStringLiteral("/fragments"));
+    request.setTransferTimeout(fragmentTransfer ? 60000 : 12000);
     request.setRawHeader("Accept", "application/json");
     if (!token_.isEmpty()) request.setRawHeader("Authorization", "Bearer " + token_);
     QByteArray payload;
@@ -81,6 +84,10 @@ void ApiClient::request(const QByteArray& method, const QString& path,
                      [reply, callback = std::move(callback)]() mutable {
         ApiResponse result;
         result.status = reply->attribute(QNetworkRequest::HttpStatusCodeAttribute).toInt();
+        // A reply may have received HTTP headers but then lost its body.
+        // Never treat a failed transport with a 2xx header as a successful ACK.
+        if (result.ok() && reply->error() != QNetworkReply::NoError)
+            result.status = 0;
         const QByteArray raw = reply->readAll();
         const QJsonDocument document = QJsonDocument::fromJson(raw);
         if (document.isObject()) result.data = document.object();

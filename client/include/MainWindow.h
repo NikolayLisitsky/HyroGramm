@@ -224,6 +224,7 @@ private:
     AttachmentPayload outboundAttachment_;
     int outboundIndex_ = 0;
     int outboundRetries_ = 0;
+    int outboundNetworkRetries_ = 0;
     QHash<QString, PendingPacket> packets_;
     QSet<QString> completed_;
     QList<PendingAck> ackQueue_;

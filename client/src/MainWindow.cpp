@@ -881,6 +881,7 @@ void MainWindow::resetRoomState() {
     outboundAttachment_ = {};
     outboundIndex_ = 0;
     outboundRetries_ = 0;
+    outboundNetworkRetries_ = 0;
     peerBusy_ = false;
     pollBusy_ = false;
     sessionBusy_ = false;
@@ -1130,6 +1131,7 @@ void MainWindow::rotateLocalKeys(const QString& epoch) {
     outboundIsAttachment_ = false;
     outboundIndex_ = 0;
     outboundRetries_ = 0;
+    outboundNetworkRetries_ = 0;
     sending_ = false;
     peerBusy_ = false;
     pollBusy_ = false;
@@ -1432,6 +1434,7 @@ void MainWindow::sendMessage() {
         outboundText_ = body;
         outboundIndex_ = 0;
         outboundRetries_ = 0;
+        outboundNetworkRetries_ = 0;
         sending_ = true;
         ++outboundGeneration_;
         sendProgress_->hide();
@@ -1714,6 +1717,7 @@ void MainWindow::sendSelectedFile() {
         outboundAttachment_ = std::move(prepared.attachment);
         outboundIndex_ = 0;
         outboundRetries_ = 0;
+        outboundNetworkRetries_ = 0;
         sendProgressLabel_->setText(QStringLiteral("Передача фрагментов: 0/%1").arg(outbound_.size()));
         sendProgress_->setValue(0);
         sendNextFragment();
@@ -1807,18 +1811,48 @@ void MainWindow::sendNextFragment() {
               [this, version, generation](const ApiResponse& response) {
         if (version != roomVersion_ || generation != outboundGeneration_ || !sending_) return;
         const QString status = idFrom(response.data, "status");
+        // A timeout or temporary server failure does not mean the broker did
+        // not receive the fragment. Retry the SAME packet ID and index; the
+        // server already deduplicates publisher-confirm retries.
+        const bool transient = response.status == 0 || response.status == 408 ||
+            response.status == 429 || (response.status >= 500 && response.status < 600) ||
+            (response.status == 202 && status.isEmpty());
+        if (transient && outboundNetworkRetries_ < 5) {
+            ++outboundNetworkRetries_;
+            const int delay = 1000 * (1 << std::min(outboundNetworkRetries_ - 1, 3));
+            const QString reason = response.error.isEmpty()
+                ? QStringLiteral("Некорректный ответ API (HTTP %1)").arg(response.status)
+                : response.error;
+            const QString message = QStringLiteral("Фрагмент %1/%2: повтор %3/5 (%4)")
+                .arg(outboundIndex_ + 1).arg(outbound_.size())
+                .arg(outboundNetworkRetries_).arg(reason);
+            sendProgressLabel_->setText(message);
+            sendProgressLabel_->show();
+            cancelSendButton_->setEnabled(true);
+            cancelSendButton_->show();
+            notice(message, true);
+            QTimer::singleShot(delay, this, [this, version, generation] {
+                if (roomVersion_ == version && outboundGeneration_ == generation && sending_)
+                    sendNextFragment();
+            });
+            return;
+        }
         if (response.status == 202 &&
             (status == QStringLiteral("queue_initializing") ||
              status == QStringLiteral("broker_confirm_pending"))) {
             if (++outboundRetries_ > 100) {
+                const qsizetype fragmentCount = outbound_.size();
                 requestOutboundCancellation(roomId_, outboundPacketId_);
                 sending_ = false;
                 updateSendingUi(false);
                 cancelSendButton_->hide();
                 outbound_.clear();
                 outboundAttachment_ = {};
-                notice(QStringLiteral("Нет подтверждения RabbitMQ для фрагмента. "
-                                      "Передача остановлена, возможна частичная доставка."), true);
+                const QString message = QStringLiteral("Нет подтверждения RabbitMQ: фрагмент %1/%2 (%3). Передача остановлена.")
+                    .arg(outboundIndex_ + 1).arg(fragmentCount).arg(status);
+                sendProgressLabel_->setText(message);
+                sendProgressLabel_->show();
+                notice(message, true);
                 return;
             }
             const int delay = status == QStringLiteral("queue_initializing") ? 700 : 200;
@@ -1834,14 +1868,23 @@ void MainWindow::sendNextFragment() {
             sending_ = false;
             updateSendingUi(false);
             cancelSendButton_->hide();
+            const QString reason = !response.error.isEmpty() ? response.error
+                : !status.isEmpty() ? status
+                : QStringLiteral("Некорректный ответ API (HTTP %1)").arg(response.status);
+            const QString message = QStringLiteral("Отправка остановлена на фрагменте %1/%2: %3")
+                .arg(outboundIndex_ + 1).arg(outbound_.size()).arg(reason);
             outbound_.clear();
             outboundAttachment_ = {};
-            notice(QStringLiteral("Отправка остановлена: %1. Возможна частичная доставка.")
-                       .arg(response.error.isEmpty() ? status : response.error), true);
+            // Keep the failure visible even when the cancellation reply later
+            // overwrites the general status label.
+            sendProgressLabel_->setText(message);
+            sendProgressLabel_->show();
+            notice(message, true);
             return;
         }
         ++outboundIndex_;
         outboundRetries_ = 0;
+        outboundNetworkRetries_ = 0;
         if (outboundIsAttachment_) {
             sendProgress_->setValue(int(100.0 * outboundIndex_ /
                                         std::max<qsizetype>(1, outbound_.size())));
