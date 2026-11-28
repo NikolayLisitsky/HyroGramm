@@ -1830,7 +1830,7 @@ void MainWindow::sendNextFragment() {
         sending_ = false;
         updateSendingUi(false);
         sendProgress_->setValue(100);
-        sendProgressLabel_->setText(QStringLiteral("Все фрагменты подтверждены RabbitMQ"));
+        sendProgressLabel_->setText(QStringLiteral("Публикация всех фрагментов в RabbitMQ подтверждена"));
         cancelSendButton_->hide();
         const bool saved = outboundIsAttachment_
             ? appendAttachmentMessage(QStringLiteral("Вы"), outboundAttachment_, true,
@@ -1839,8 +1839,8 @@ void MainWindow::sendNextFragment() {
         if (saved) {
             if (outboundIsAttachment_) clearStagedAttachment();
             compose_->clear();
-            notice(QStringLiteral("Все фрагменты подтверждены брокером и пакет сохранён в SQLite. "
-                                  "Подтверждение получения собеседником пока отсутствует."));
+            notice(QStringLiteral("Отправка в брокер завершена. Сообщение сохранено в локальной истории. "
+                                  "Статус доставки собеседнику не отслеживается."));
         }
         outbound_.clear();
         outboundText_.clear();

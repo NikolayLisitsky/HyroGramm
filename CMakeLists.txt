@@ -1,11 +1,11 @@
 cmake_minimum_required(VERSION 3.24)
-project(HyroGramm VERSION 0.7.2 LANGUAGES CXX)
+project(HyroGramm VERSION 1.0.0 LANGUAGES CXX)
 
 set(CMAKE_CXX_STANDARD 20)
 set(CMAKE_CXX_STANDARD_REQUIRED ON)
 set(CMAKE_CXX_EXTENSIONS OFF)
 
-option(HYROGRAMM_BUILD_APPS "Build experimental Qt client and server" ON)
+option(HYROGRAMM_BUILD_APPS "Build Qt client and server" ON)
 option(HYROGRAMM_BUILD_TESTS "Build crypto smoke tests" ON)
 option(HYROGRAMM_ENABLE_RABBITMQ "Enable RabbitMQ transport in server" ON)
 
@@ -103,6 +103,7 @@ if(HYROGRAMM_BUILD_APPS)
             target_link_libraries(HyroGrammServer PRIVATE amqpcpp)
         endif()
         target_include_directories(HyroGrammServer PRIVATE server/include)
+        target_compile_definitions(HyroGrammServer PRIVATE HYROGRAMM_VERSION="${PROJECT_VERSION}")
         target_link_libraries(HyroGrammServer PRIVATE
             Qt6::Core Qt6::Network Qt6::HttpServer Qt6::Sql HyroCrypto)
         configure_file(server/sql/001_auth.sql "${CMAKE_CURRENT_BINARY_DIR}/001_auth.sql" COPYONLY)
@@ -147,7 +148,7 @@ if(HYROGRAMM_BUILD_APPS)
             client/src/LocalHistoryStore.cpp
             client/src/MainWindow.cpp)
         target_include_directories(HyroGrammClient PRIVATE client/include)
-        target_compile_definitions(HyroGrammClient PRIVATE NOMINMAX)
+        target_compile_definitions(HyroGrammClient PRIVATE NOMINMAX HYROGRAMM_VERSION="${PROJECT_VERSION}")
         target_link_libraries(HyroGrammClient PRIVATE
             Qt6::Core Qt6::Widgets Qt6::Network Qt6::Sql Qt6::Concurrent HyroCrypto)
 

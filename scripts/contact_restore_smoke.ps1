@@ -33,7 +33,7 @@ function ContainsRoom($collection, [string]$id, [bool]$active) {
 }
 
 $health = Invoke-RestMethod "$base/health"
-Must ($health.version -eq '0.7.2') 'Expected HyroGramm stage 13.5 server 0.7.2'
+Must ($health.version -eq '1.0.0') 'Expected HyroGramm server 1.0.0'
 $a = Account 'resta_'
 $b = Account 'restb_'
 $invite = Post '/api/contacts/requests' $a @{login=$b.login}

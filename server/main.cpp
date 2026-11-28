@@ -113,6 +113,8 @@ QString environmentOr(const char* name, const char* fallback) {
 
 int main(int argc, char* argv[]) {
     QCoreApplication app(argc, argv);
+    app.setApplicationName(QStringLiteral("HyroGrammServer"));
+    app.setApplicationVersion(QStringLiteral(HYROGRAMM_VERSION));
 
     if (!QSqlDatabase::isDriverAvailable(QStringLiteral("QPSQL"))) {
         qCritical() << "Qt QPSQL driver missing. Available drivers:" << QSqlDatabase::drivers();
@@ -231,7 +233,7 @@ int main(int argc, char* argv[]) {
     };
     http.route("/health", []() {
         return QJsonObject{{"service", "HyroGrammServer"}, {"status", "ok"},
-                           {"version", "0.7.2"}};
+                           {"version", QCoreApplication::applicationVersion()}};
     });
 
     http.route("/api/auth/register", QHttpServerRequest::Method::Post,

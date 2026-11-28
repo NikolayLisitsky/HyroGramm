@@ -26,7 +26,7 @@ function Post($path, $account, $body) {
 function Get($path, $account) { Invoke-RestMethod "$base$path" -Headers $account.headers }
 
 $health = Invoke-RestMethod "$base/health"
-Must ($health.version -eq '0.7.2') 'Expected HyroGramm stage 13.5 server 0.7.2'
+Must ($health.version -eq '1.0.0') 'Expected HyroGramm server 1.0.0'
 $a = Account 'sec_a_'
 $b = Account 'sec_b_'
 $outsider = Account 'sec_o_'
