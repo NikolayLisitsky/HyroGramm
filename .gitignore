@@ -1,25 +1,48 @@
-# Build and distribution artifacts
+# HyroGramm 1.0.0 — C++20 / CMake / Qt / Windows
+
+# Build and deployment output
 /build/
 /build-*/
+/build_*/
+/cmake-build-*/
 /dist/
 /out/
 /CMakeFiles/
 /CMakeCache.txt
 /Testing/
+/CMakeUserPresets.json
+/compile_commands.json
+/cmake_install.cmake
+/Makefile
+/install_manifest.txt
+
+# Compiled binaries and debug symbols
 *.exe
 *.dll
 *.obj
 *.o
 *.a
 *.lib
+*.so
+*.so.*
+*.dylib
 *.pdb
+*.ilk
+*.exp
+*.dmp
 
-# Local IDE settings
+# Local IDE and OS files
 /.vscode/
 /.idea/
+/.vs/
 *.user
+*.user.*
+*.suo
+Thumbs.db
+Desktop.ini
+.DS_Store
 
-# Local data, database backups and logs
+# Local databases, SQLite sidecars and backups
 *.db
 *.db-*
 *.sqlite
@@ -28,15 +51,27 @@
 *.sqlite3-*
 *.dump
 *.backup
+*.bak
+
+# Logs and temporary files
 *.log
 *.tmp
 *.part
+*.swp
+*~
 
-# Local credentials and configuration
+# Local credentials and private keys
 .env
 .env.*
 !.env.example
+!.env.*.example
 *.pem
 *.key
 *.pfx
 *.p12
+.erlang.cookie
+
+# Local archives and release packages
+/*.zip
+/*.7z
+/*.rar
