@@ -43,7 +43,11 @@ void parallel_for_blocks(std::size_t block_count, Fn&& fn) {
     }
 
     const std::size_t hardware = std::max<std::size_t>(1, std::thread::hardware_concurrency());
-    const std::size_t workers_count = std::min(hardware, block_count);
+    const std::size_t workers_count = std::min({hardware, std::size_t(8), block_count});
+    if (workers_count == 1 || block_count < 1024) {
+        for (std::size_t i = 0; i < block_count; ++i) fn(i);
+        return;
+    }
     const std::size_t blocks_per_worker = (block_count + workers_count - 1) / workers_count;
 
     std::vector<std::future<void>> workers;
@@ -146,28 +150,24 @@ private:
     template <typename Work>
     void apply_blocks(std::size_t count, Work&& work) const {
         if (!progress_) { parallel_for_blocks(count, work); return; }
-        for (std::size_t i = 0; i < count; ++i) {
-            checkpoint(i, count);
-            work(i);
+        // The coordinating thread alone calls the progress callback after workers join.
+        constexpr std::size_t batch = 16384;
+        for (std::size_t begin = 0; begin < count; begin += batch) {
+            checkpoint(begin, count);
+            parallel_for_blocks(std::min(batch, count - begin),
+                                [&](std::size_t i) { work(begin + i); });
         }
         checkpoint(count, count);
     }
 
-    INFO ecb(INFO_SPAN data, bool encrypting) const {
-        const std::size_t block_count = data.size() / block_size_;
-        std::vector<INFO> blocks(block_count);
-
-        auto work = [&](std::size_t i) {
-            const INFO_SPAN block(data.data() + i * block_size_, block_size_);
-            blocks[i] = encrypting ? algorithm_->encrypt(block) : algorithm_->decrypt(block);
-        };
-        apply_blocks(block_count, work);
-
+    INFO ecb(INFO_SPAN data, bool encrypting) {
+        const std::size_t count = data.size() / block_size_;
         INFO result(data.size());
-        for (std::size_t i = 0; i < block_count; ++i) {
-            std::copy(blocks[i].begin(), blocks[i].end(),
-                      result.begin() + static_cast<std::ptrdiff_t>(i * block_size_));
-        }
+        apply_blocks(count, [&](std::size_t i) {
+            const INFO_SPAN block(data.data() + i * block_size_, block_size_);
+            const INFO transformed = encrypting ? algorithm_->encrypt(block) : algorithm_->decrypt(block);
+            std::copy(transformed.begin(), transformed.end(), result.begin() + i * block_size_);
+        });
         return result;
     }
 
@@ -187,28 +187,17 @@ private:
     }
 
     INFO cbc_decrypt(INFO_SPAN data) {
-        const std::size_t block_count = data.size() / block_size_;
-        std::vector<INFO> intermediate(block_count);
-
-        auto work = [&](std::size_t i) {
-            const INFO_SPAN block(data.data() + i * block_size_, block_size_);
-            intermediate[i] = algorithm_->decrypt(block);
-        };
-        apply_blocks(block_count, work);
-
+        const std::size_t count = data.size() / block_size_;
         INFO result(data.size());
-        for (std::size_t i = 0; i < block_count; ++i) {
-            const INFO_SPAN previous = i == 0
-                ? INFO_SPAN(feedback_.data(), feedback_.size())
-                : INFO_SPAN(data.data() + (i - 1) * block_size_, block_size_);
-            INFO plain = bit_op::xor_vectors(intermediate[i], previous);
-            std::copy(plain.begin(), plain.end(),
-                      result.begin() + static_cast<std::ptrdiff_t>(i * block_size_));
-        }
-
-        if (block_count != 0) {
-            feedback_ = slice(data, (block_count - 1) * block_size_, block_size_);
-        }
+        apply_blocks(count, [&](std::size_t i) {
+            const std::size_t offset = i * block_size_;
+            const INFO_SPAN previous = i == 0 ? INFO_SPAN(feedback_)
+                : INFO_SPAN(data.data() + offset - block_size_, block_size_);
+            const INFO decoded = algorithm_->decrypt(INFO_SPAN(data.data() + offset, block_size_));
+            for (std::size_t j = 0; j < block_size_; ++j)
+                result[offset + j] = static_cast<BYTE>(decoded[j] ^ previous[j]);
+        });
+        if (count) feedback_ = slice(data, data.size() - block_size_, block_size_);
         return result;
     }
 
@@ -258,17 +247,17 @@ private:
     }
 
     INFO cfb_decrypt(INFO_SPAN data) {
+        const std::size_t count = data.size() / block_size_;
         INFO result(data.size());
-        for (std::size_t offset = 0; offset < data.size(); offset += block_size_) {
-            checkpoint(offset / block_size_, data.size() / block_size_);
-            const INFO cipher = slice(data, offset, block_size_);
-            INFO stream = algorithm_->encrypt(feedback_);
-            INFO plain = bit_op::xor_vectors(cipher, stream);
-            std::copy(plain.begin(), plain.end(),
-                      result.begin() + static_cast<std::ptrdiff_t>(offset));
-            feedback_ = cipher;
-        }
-        checkpoint(data.size() / block_size_, data.size() / block_size_);
+        apply_blocks(count, [&](std::size_t i) {
+            const std::size_t offset = i * block_size_;
+            const INFO_SPAN previous = i == 0 ? INFO_SPAN(feedback_)
+                : INFO_SPAN(data.data() + offset - block_size_, block_size_);
+            const INFO decoded = algorithm_->encrypt(previous);
+            for (std::size_t j = 0; j < block_size_; ++j)
+                result[offset + j] = static_cast<BYTE>(data[offset + j] ^ decoded[j]);
+        });
+        if (count) feedback_ = slice(data, data.size() - block_size_, block_size_);
         return result;
     }
 
@@ -306,16 +295,24 @@ private:
 
     INFO random_delta(INFO_SPAN data) {
         INFO result(data.size());
-        for (std::size_t offset = 0; offset < data.size(); offset += block_size_) {
-            checkpoint(offset / block_size_, data.size() / block_size_);
-            const INFO stream = algorithm_->encrypt(random_state_);
-            const INFO_SPAN block(data.data() + offset, block_size_);
-            INFO transformed = bit_op::xor_vectors(block, stream);
-            std::copy(transformed.begin(), transformed.end(),
-                      result.begin() + static_cast<std::ptrdiff_t>(offset));
-            bit_op::add_bytes_in_place(random_state_, delta_);
+        const std::size_t count = data.size() / block_size_;
+        constexpr std::size_t batch = 16384;
+        for (std::size_t begin = 0; begin < count; begin += batch) {
+            checkpoint(begin, count);
+            const std::size_t n = std::min(batch, count - begin);
+            INFO states(n * block_size_);
+            for (std::size_t i = 0; i < n; ++i) {
+                std::copy(random_state_.begin(), random_state_.end(), states.begin() + i * block_size_);
+                bit_op::add_bytes_in_place(random_state_, delta_);
+            }
+            parallel_for_blocks(n, [&](std::size_t i) {
+                const INFO stream = algorithm_->encrypt(INFO_SPAN(states.data() + i * block_size_, block_size_));
+                const std::size_t offset = (begin + i) * block_size_;
+                for (std::size_t j = 0; j < block_size_; ++j)
+                    result[offset + j] = static_cast<BYTE>(data[offset + j] ^ stream[j]);
+            });
         }
-        checkpoint(data.size() / block_size_, data.size() / block_size_);
+        checkpoint(count, count);
         return result;
     }
 

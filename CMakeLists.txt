@@ -41,6 +41,10 @@ if(HYROGRAMM_BUILD_TESTS)
         target_link_libraries(hyro_password_kdf_tests PRIVATE HyroCrypto)
         add_test(NAME HyroPasswordKdfTest COMMAND hyro_password_kdf_tests)
 
+        add_executable(hyro_parallel_progress_tests tests/parallel_progress_tests.cpp)
+        target_link_libraries(hyro_parallel_progress_tests PRIVATE HyroCrypto)
+        add_test(NAME HyroParallelProgressTest COMMAND hyro_parallel_progress_tests)
+
         add_executable(hyro_crypto_tests tests/crypto_smoke.cpp)
         target_link_libraries(hyro_crypto_tests PRIVATE HyroCrypto)
         add_test(NAME HyroCryptoSmokeTest COMMAND hyro_crypto_tests)

@@ -342,9 +342,8 @@ QJsonArray RabbitRelay::pending(qint64 roomId, qint64 recipientId, int limit) co
     const auto it = deliveries_.constFind(queue);
     if (it == deliveries_.cend() || it.value().isEmpty()) return result;
     const auto& list = it.value();
-    // Round-robin reads: no fragment can be ACKed until all fragments of its
-    // authenticated packet arrive. Always returning the first 16 would
-    // deadlock transfers larger than 16 pieces.
+    // Round-robin reads allow other fragments to progress while receipts
+    // await ACK. Clients ACK each fragment after durable SQLite staging.
     const qsizetype count = list.size();
     const qsizetype start = pendingOffsets_.value(queue) % count;
     const qsizetype batch = std::min(qsizetype(std::clamp(limit, 1, 32)), count);
@@ -368,7 +367,10 @@ bool RabbitRelay::acknowledge(qint64 roomId, qint64 recipientId,
         if (!channel_->ack(item.deliveryTag)) return false;
         // Remove our controlled ciphertext copy immediately after AMQP acknowledgement.
         it.value().removeIf([&](const Receipt& r) { return r.receiptId == receiptId; });
-        if (it.value().isEmpty()) deliveries_.erase(it);
+        if (it.value().isEmpty()) {
+            pendingOffsets_.remove(queueName(roomId, recipientId));
+            deliveries_.erase(it);
+        }
         return true;
     }
     return false;

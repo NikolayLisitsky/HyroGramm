@@ -18,6 +18,7 @@
 #include <QVector>
 
 class QCheckBox;
+class QCloseEvent;
 class QComboBox;
 class QLabel;
 class QLineEdit;
@@ -34,6 +35,8 @@ class MainWindow final : public QMainWindow {
 public:
     explicit MainWindow(QWidget* parent = nullptr);
     ~MainWindow() override;
+protected:
+    void closeEvent(QCloseEvent* event) override;
 
 private:
     struct PreparedAttachment {
@@ -156,6 +159,10 @@ private:
     QHash<QString, QHash<QString, PendingPacket>> roomPackets_;
     QHash<QString, QSet<QString>> roomCompleted_;
     QTimer timer_;
+    bool heartbeatBusy_ = false;
+    bool closing_ = false;
+    bool allowClose_ = false;
+    void heartbeat();
     QStackedWidget* pages_ = nullptr;
     QLineEdit* loginInput_ = nullptr;
     QLineEdit* passwordInput_ = nullptr;

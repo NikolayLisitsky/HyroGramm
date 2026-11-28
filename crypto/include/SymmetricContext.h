@@ -79,8 +79,8 @@ public:
     [[nodiscard]] INFO remove_padding(INFO_SPAN data) const override;
 };
 
-// Return false to cancel at a block boundary. Called periodically from the
-// processing thread; callers must not access Qt widgets in this callback.
+// Return false to cancel at a block or batch boundary. Called periodically
+// from the coordinating processing thread, not worker threads. Do not access Qt widgets.
 using BlockProgress = std::function<bool(std::size_t, std::size_t)>;
 
 class SymmetricEncryptingContext {

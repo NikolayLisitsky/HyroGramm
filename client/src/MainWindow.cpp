@@ -1,6 +1,7 @@
 #include "MainWindow.h"
 
 #include <QCheckBox>
+#include <QCloseEvent>
 #include <QComboBox>
 #include <QDateTime>
 #include <QBuffer>
@@ -96,7 +97,11 @@ MainWindow::MainWindow(QWidget* parent) : QMainWindow(parent), api_(this) {
     buildUi();
     timer_.setInterval(1400);
     connect(&timer_, &QTimer::timeout, this, [this] {
-        if (api_.authenticated() && ++timerTicks_ % 3 == 0) pollContactEvents();
+        if (closing_) return;
+        if (api_.authenticated() && ++timerTicks_ % 3 == 0) {
+            heartbeat();
+            pollContactEvents();
+        }
         if (!roomId_.isEmpty() && contactActive_ && !joining_ && !leaving_) checkSession();
     });
     timer_.start();
@@ -107,6 +112,40 @@ MainWindow::~MainWindow() {
     cancelBackgroundJobs();
     api_.clearToken();
     crypto_->reset();
+}
+
+void MainWindow::heartbeat() {
+    if (heartbeatBusy_ || closing_ || !api_.authenticated() || myId_.isEmpty()) return;
+    heartbeatBusy_ = true;
+    const quint64 account = accountVersion_;
+    api_.get(QStringLiteral("/api/auth/me"), [this, account](const ApiResponse& response) {
+        if (account != accountVersion_ || closing_) return;
+        heartbeatBusy_ = false;
+        if (response.status == 401) {
+            logout();
+            QMessageBox::warning(this, QStringLiteral("Сессия"),
+                QStringLiteral("Сессия истекла. Войдите в аккаунт снова."));
+        }
+    });
+}
+
+void MainWindow::closeEvent(QCloseEvent* event) {
+    if (allowClose_ || !api_.authenticated()) { event->accept(); return; }
+    event->ignore();
+    if (closing_) return;
+    closing_ = true;
+    timer_.stop();
+    ++accountVersion_;
+    resetRoomState();
+    setEnabled(false);
+    const auto finish = [this] {
+        if (allowClose_) return;
+        api_.clearToken();
+        allowClose_ = true;
+        close();
+    };
+    QTimer::singleShot(2000, this, finish);
+    api_.post(QStringLiteral("/api/auth/logout"), {}, [finish](const ApiResponse&) { finish(); });
 }
 
 void MainWindow::buildUi() {
@@ -460,6 +499,7 @@ void MainWindow::signedIn(const QString& token, QString password) {
         if (version != accountVersion_) { password.fill(QChar(u'\0')); return; }
         if (!result.ok()) {
             password.fill(QChar(u'\0'));
+            api_.post(QStringLiteral("/api/auth/logout"), {}, [](const ApiResponse&){});
             api_.clearToken();
             QMessageBox::warning(this, QStringLiteral("Сессия"), result.error);
             return;
@@ -470,6 +510,7 @@ void MainWindow::signedIn(const QString& token, QString password) {
         const bool opened = historyStore_.openAccount(myId_, password, &historyError);
         password.fill(QChar(u'\0'));
         if (!opened) {
+            api_.post(QStringLiteral("/api/auth/logout"), {}, [](const ApiResponse&){});
             api_.clearToken();
             myId_.clear();
             myLogin_.clear();
@@ -490,6 +531,7 @@ void MainWindow::signedIn(const QString& token, QString password) {
 
 void MainWindow::logout() {
     ++accountVersion_;
+    heartbeatBusy_ = false;
     contactEventsBusy_ = false;
     lastContactEventId_ = 0;
     timerTicks_ = 0;
@@ -511,7 +553,11 @@ void MainWindow::logout() {
     historyStore_.close();
     roomPackets_.clear();
     roomCompleted_.clear();
-    api_.post(QStringLiteral("/api/auth/logout"), {}, [](const ApiResponse&){});
+    authButton_->setEnabled(false);
+    const quint64 logoutVersion = accountVersion_;
+    api_.post(QStringLiteral("/api/auth/logout"), {}, [this, logoutVersion](const ApiResponse&) {
+        if (logoutVersion == accountVersion_ && !closing_) authButton_->setEnabled(true);
+    });
     api_.clearToken();
     myId_.clear();
     myLogin_.clear();

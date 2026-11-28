@@ -60,22 +60,27 @@ bool AuthStore::findAccount(const QString& login, Account* result) {
     return true;
 }
 
-bool AuthStore::issueSession(qint64 userId, const QByteArray& tokenDigest) {
+IssueSessionResult AuthStore::issueSession(qint64 userId, const QByteArray& tokenDigest) {
     QSqlQuery query(db_);
     if (!query.prepare(QStringLiteral(
-            "INSERT INTO auth_sessions(user_id, token_hash, expires_at) "
-            "VALUES (:id, :digest, now() + interval '24 hours')"))) return false;
+            "INSERT INTO auth_sessions(user_id, token_hash, expires_at, lease_until) "
+            "VALUES (:id, :digest, now() + interval '24 hours', now() + interval '90 seconds') "
+            "ON CONFLICT (user_id) DO NOTHING RETURNING id"))) return IssueSessionResult::Failed;
     query.bindValue(QStringLiteral(":id"), userId);
     query.bindValue(QStringLiteral(":digest"), tokenDigest);
-    return query.exec();
+    if (!query.exec()) return IssueSessionResult::Failed;
+    return query.next() ? IssueSessionResult::Issued : IssueSessionResult::AlreadyActive;
 }
 
-bool AuthStore::accountForSession(const QByteArray& tokenDigest, Account* account) {
+bool AuthStore::accountForSession(const QByteArray& tokenDigest, Account* account, bool renewLease) {
     QSqlQuery query(db_);
-    if (!query.prepare(QStringLiteral(
-            "SELECT u.id, u.login FROM auth_sessions s "
-            "JOIN users u ON u.id = s.user_id "
-            "WHERE s.token_hash = :digest AND s.expires_at > now()"))) return false;
+    const QString sql = renewLease ? QStringLiteral(
+            "UPDATE auth_sessions s SET lease_until = now() + interval '90 seconds' "
+            "FROM users u WHERE u.id = s.user_id AND s.token_hash = :digest "
+            "AND s.expires_at > now() AND s.lease_until > now() RETURNING u.id, u.login")
+        : QStringLiteral("SELECT u.id, u.login FROM auth_sessions s JOIN users u ON u.id = s.user_id "
+            "WHERE s.token_hash = :digest AND s.expires_at > now() AND s.lease_until > now()");
+    if (!query.prepare(sql)) return false;
     query.bindValue(QStringLiteral(":digest"), tokenDigest);
     if (!query.exec() || !query.next()) return false;
     if (account) {
@@ -92,9 +97,12 @@ bool AuthStore::revokeSession(const QByteArray& tokenDigest) {
     return query.exec() && query.numRowsAffected() == 1;
 }
 
-bool AuthStore::deleteExpiredSessions() {
+bool AuthStore::deleteExpiredSessions(QList<QByteArray>* removed) {
     QSqlQuery query(db_);
-    return query.exec(QStringLiteral("DELETE FROM auth_sessions WHERE expires_at <= now()"));
+    if (!query.exec(QStringLiteral("DELETE FROM auth_sessions WHERE expires_at <= now() "
+                                  "OR lease_until <= now() RETURNING token_hash"))) return false;
+    while (query.next()) if (removed) removed->append(query.value(0).toByteArray());
+    return true;
 }
 
 } // namespace hyro::server

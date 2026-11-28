@@ -18,3 +18,8 @@ CREATE TABLE IF NOT EXISTS auth_sessions (
 );
 
 CREATE INDEX IF NOT EXISTS auth_sessions_expiration_idx ON auth_sessions(expires_at);
+
+-- Stage 14: old tokens expire once when lease_until is introduced.
+ALTER TABLE auth_sessions ADD COLUMN IF NOT EXISTS lease_until TIMESTAMPTZ NOT NULL DEFAULT now();
+DELETE FROM auth_sessions WHERE expires_at <= now() OR lease_until <= now();
+CREATE UNIQUE INDEX IF NOT EXISTS auth_sessions_one_per_user_idx ON auth_sessions(user_id);

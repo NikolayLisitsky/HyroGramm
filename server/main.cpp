@@ -30,6 +30,7 @@
 #include <QUuid>
 #include <QTcpServer>
 #include <QDebug>
+#include <QTimer>
 
 
 #include <stdexcept>
@@ -165,6 +166,17 @@ int main(int argc, char* argv[]) {
         return 1;
     }
     RoomSessions roomSessions;
+    auto cleanupSessions = [&store, &roomSessions]() {
+        QList<QByteArray> removed;
+        if (!store.deleteExpiredSessions(&removed)) return false;
+        for (const auto& digest : removed) roomSessions.forgetToken(digest);
+        return true;
+    };
+    QTimer sessionCleanup;
+    QObject::connect(&sessionCleanup, &QTimer::timeout, &app, [&cleanupSessions] {
+        if (!cleanupSessions()) qWarning() << "Expired session cleanup failed";
+    });
+    sessionCleanup.start(5000);
 #ifdef HYROGRAMM_ENABLE_RABBITMQ
     // Packet cancellation survives server restarts. The cancel record includes
     // a recipient scoped to the authenticated sender's *other* room member.
@@ -249,7 +261,7 @@ int main(int argc, char* argv[]) {
     });
 
     http.route("/api/auth/login", QHttpServerRequest::Method::Post,
-               [&store, dummyHash, &authAllowed](const QHttpServerRequest& request) -> QHttpServerResponse {
+               [&store, dummyHash, &authAllowed, &cleanupSessions](const QHttpServerRequest& request) -> QHttpServerResponse {
         if (!authAllowed(request, QStringLiteral("login"), 30))
             return errorResponse("Too many login requests", Status::TooManyRequests);
         QString login, password;
@@ -264,11 +276,17 @@ int main(int argc, char* argv[]) {
         password.fill(QChar(u'\0'));
         if (!found || !valid) return errorResponse("Invalid login or password", Status::Unauthorized);
         const QByteArray token = hyro::server::newSessionToken();
-        if (!store.issueSession(account.id, hyro::server::sessionTokenDigest(token)))
+        if (!cleanupSessions())
+            return errorResponse("Database operation failed", Status::InternalServerError);
+        const auto issued = store.issueSession(account.id, hyro::server::sessionTokenDigest(token));
+        if (issued == hyro::server::IssueSessionResult::AlreadyActive)
+            return errorResponse(QStringLiteral("Аккаунт уже используется. Завершите предыдущий сеанс или подождите до 90 секунд после аварийного закрытия."), Status::Conflict);
+        if (issued != hyro::server::IssueSessionResult::Issued)
             return errorResponse("Database operation failed", Status::InternalServerError);
         return QHttpServerResponse(QJsonObject{{"token", QString::fromLatin1(token)},
                                                {"token_type", "Bearer"},
                                                {"expires_in", 86400},
+                                               {"lease_seconds", 90},
                                                {"login", account.login}});
     });
 
@@ -276,7 +294,7 @@ int main(int argc, char* argv[]) {
                [&store](const QHttpServerRequest& request) -> QHttpServerResponse {
         const QByteArray digest = bearerDigest(request);
         Account account;
-        if (digest.isEmpty() || !store.accountForSession(digest, &account))
+        if (digest.isEmpty() || !store.accountForSession(digest, &account, true))
             return errorResponse("Unauthorized", Status::Unauthorized);
         return QHttpServerResponse(QJsonObject{{"id", QString::number(account.id)},
                                                {"login", account.login}});
