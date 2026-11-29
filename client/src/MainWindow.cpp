@@ -15,6 +15,10 @@
 #include <QDialog>
 #include <QFormLayout>
 #include <QHBoxLayout>
+#include <QFrame>
+#include <QIcon>
+#include <QPixmap>
+#include <QSize>
 #include <QJsonArray>
 #include <QJsonDocument>
 #include <QKeyEvent>
@@ -78,6 +82,21 @@ private:
     std::function<void()> sendHandler_;
 };
 
+QIcon uiIcon(const char* name) {
+    return QIcon(QStringLiteral(":/hyro/") + QString::fromLatin1(name) + QStringLiteral(".png"));
+}
+void decorateButton(QPushButton* button, const char* role, const char* icon = nullptr) {
+    button->setObjectName(QString::fromLatin1(role));
+    if (icon) {
+        button->setIcon(uiIcon(icon));
+        button->setIconSize(QSize(17, 17));
+    }
+}
+QLabel* sectionLabel(const QString& text) {
+    auto* label = new QLabel(text);
+    label->setObjectName(QStringLiteral("sectionTitle"));
+    return label;
+}
 QString idFrom(const QJsonObject& o, const char* key) {
     return o.value(QLatin1String(key)).toString();
 }
@@ -87,6 +106,13 @@ QJsonObject decodeItem(const QListWidgetItem* item) {
 void addJsonItem(QListWidget* list, const QString& label, const QJsonObject& obj) {
     auto* item = new QListWidgetItem(label, list);
     item->setData(Qt::UserRole, QJsonDocument(obj).toJson(QJsonDocument::Compact));
+    item->setIcon(uiIcon(obj.contains(QStringLiteral("room_id")) ? "rooms" : "contacts"));
+    item->setToolTip(label);
+}
+QString hideEndpoint(QString message, const QString& endpoint) {
+    if (!endpoint.isEmpty())
+        message.replace(endpoint, QStringLiteral("сервер"));
+    return message;
 }
 QString clip(const QString& s, int length = 130) {
     return s.size() > length ? s.left(length) + QStringLiteral("…") : s;
@@ -149,48 +175,35 @@ void MainWindow::closeEvent(QCloseEvent* event) {
 }
 
 void MainWindow::buildUi() {
-    setWindowTitle(QStringLiteral("HyroGramm • %1").arg(api_.baseUrl()));
+    setWindowTitle(QStringLiteral("HyroGramm"));
     resize(1160, 760);
     setMinimumSize(880, 560);
-    setStyleSheet(QStringLiteral(R"(
-        QMainWindow, QWidget { background: #101722; color: #edf3fa; font-size: 13px; }
-        QLabel#brand { font-size: 29px; font-weight: 800; color: #8ab8ff; }
-        QLabel#pageTitle { font-size: 19px; font-weight: 700; }
-        QLineEdit, QTextEdit, QTextBrowser, QListWidget, QComboBox {
-            background: #172434; border: 1px solid #2c4057; border-radius: 8px;
-            padding: 8px; color: #edf3fa; selection-background-color: #3867a3;
-        }
-        QListWidget::item { padding: 9px; }
-        QListWidget::item:selected { background: #244667; border-radius: 5px; }
-        QPushButton { background: #2f68aa; color: white; border: none; border-radius: 8px;
-                      padding: 9px 13px; font-weight: 600; }
-        QPushButton:hover { background: #3a7cc8; }
-        QPushButton:disabled { background: #344354; color: #8190a4; }
-        QTabWidget::pane { border: 1px solid #2a3c51; border-radius: 8px; }
-        QTabBar::tab { background: #172434; padding: 9px; color: #b9c9da; }
-        QTabBar::tab:selected { background: #244667; color: white; }
-        QSplitter::handle { background: #233449; }
-    )"));
-
     pages_ = new QStackedWidget(this);
+    pages_->setObjectName(QStringLiteral("pages"));
     setCentralWidget(pages_);
 
     auto* authPage = new QWidget;
+    authPage->setObjectName(QStringLiteral("authPage"));
+    authPage->setAttribute(Qt::WA_StyledBackground, true);
     auto* authOuter = new QVBoxLayout(authPage);
-    authOuter->setContentsMargins(80, 40, 80, 45);
+    authOuter->setContentsMargins(35, 20, 35, 20);
     authOuter->addStretch();
+    auto* authForm = new QFrame;
+    authForm->setObjectName(QStringLiteral("authCard"));
+    authForm->setMinimumWidth(340);
+    authForm->setMaximumWidth(420);
+    auto* form = new QVBoxLayout(authForm);
+    form->setContentsMargins(26, 20, 26, 20);
+    form->setSpacing(10);
+    auto* mark = new QLabel;
+    mark->setPixmap(QPixmap(QStringLiteral(":/hyro/hyrogramm.png")).scaled(84, 84, Qt::KeepAspectRatio, Qt::SmoothTransformation));
+    mark->setAlignment(Qt::AlignCenter);
+    form->addWidget(mark);
     auto* brand = new QLabel(QStringLiteral("HyroGramm"));
     brand->setObjectName(QStringLiteral("brand"));
     brand->setAlignment(Qt::AlignCenter);
-    authOuter->addWidget(brand);
-    auto* subtitle = new QLabel(QStringLiteral("Учебный защищённый мессенджер • %1").arg(api_.baseUrl()));
-    subtitle->setAlignment(Qt::AlignCenter);
-    authOuter->addWidget(subtitle);
-    authOuter->addSpacing(25);
-    auto* authForm = new QWidget;
-    authForm->setMaximumWidth(380);
-    auto* form = new QVBoxLayout(authForm);
-    form->setSpacing(12);
+    form->addWidget(brand);
+    form->addSpacing(8);
     loginInput_ = new QLineEdit;
     loginInput_->setPlaceholderText(QStringLiteral("Логин (латиница, строчные буквы)"));
     passwordInput_ = new QLineEdit;
@@ -198,21 +211,23 @@ void MainWindow::buildUi() {
     passwordInput_->setPlaceholderText(QStringLiteral("Пароль (минимум 10 символов)"));
     registration_ = new QCheckBox(QStringLiteral("Создать новый аккаунт"));
     authButton_ = new QPushButton(QStringLiteral("Войти"));
+    decorateButton(authButton_, "primary", "rooms");
     form->addWidget(loginInput_);
     form->addWidget(passwordInput_);
     form->addWidget(registration_);
     form->addWidget(authButton_);
     authOuter->addWidget(authForm, 0, Qt::AlignHCenter);
-    auto* authWarning = new QLabel(QStringLiteral(
-        "DH-обмен не подтверждает личность собеседника. "
-        "Подключение к удалённому серверу разрешено только через Tailscale VPN. "
-        "Проверяйте код DH независимо, если необходима защита от подмены ключей."));
-    if (!api_.configurationError().isEmpty())
-        authWarning->setText(api_.configurationError());
-    authWarning->setWordWrap(true);
-    authWarning->setAlignment(Qt::AlignCenter);
-    authOuter->addSpacing(20);
-    authOuter->addWidget(authWarning);
+    // Display a configuration error only when the endpoint is invalid.
+    if (!api_.configurationError().isEmpty()) {
+        auto* authWarning = new QLabel(QStringLiteral(
+            "Некорректная конфигурация подключения к серверу. Проверьте HYRO_SERVER_URL."));
+        authWarning->setObjectName(QStringLiteral("authWarning"));
+        authWarning->setMaximumWidth(700);
+        authWarning->setWordWrap(true);
+        authWarning->setAlignment(Qt::AlignCenter);
+        authOuter->addSpacing(20);
+        authOuter->addWidget(authWarning, 0, Qt::AlignHCenter);
+    }
     authOuter->addStretch();
     pages_->addWidget(authPage);
 
@@ -228,17 +243,26 @@ void MainWindow::buildUi() {
     });
 
     auto* dashboard = new QWidget;
+    dashboard->setObjectName(QStringLiteral("dashboard"));
     auto* dashLayout = new QVBoxLayout(dashboard);
     dashLayout->setContentsMargins(14, 12, 14, 10);
-    auto* top = new QHBoxLayout;
+    auto* topBar = new QFrame;
+    topBar->setObjectName(QStringLiteral("topBar"));
+    auto* top = new QHBoxLayout(topBar);
+    top->setContentsMargins(12, 7, 12, 7);
+    auto* appMark = new QLabel;
+    appMark->setPixmap(QPixmap(QStringLiteral(":/hyro/hyrogramm.png")).scaled(36, 36, Qt::KeepAspectRatio, Qt::SmoothTransformation));
+    top->addWidget(appMark);
     accountTitle_ = new QLabel(QStringLiteral("HyroGramm"));
     accountTitle_->setObjectName(QStringLiteral("pageTitle"));
     auto* refresh = new QPushButton(QStringLiteral("Обновить"));
     auto* logoutButton = new QPushButton(QStringLiteral("Выход"));
+    decorateButton(refresh, "secondary", "refresh");
+    decorateButton(logoutButton, "secondary", "logout");
     top->addWidget(accountTitle_, 1);
     top->addWidget(refresh);
     top->addWidget(logoutButton);
-    dashLayout->addLayout(top);
+    dashLayout->addWidget(topBar);
     connect(refresh, &QPushButton::clicked, this, &MainWindow::refreshAll);
     connect(logoutButton, &QPushButton::clicked, this, &MainWindow::logout);
 
@@ -246,57 +270,73 @@ void MainWindow::buildUi() {
     auto* sidebar = new QTabWidget;
     sidebar->setMinimumWidth(290);
     sidebar->setMaximumWidth(415);
+    sidebar->setIconSize(QSize(17, 17));
 
     auto* contactsTab = new QWidget;
+    contactsTab->setObjectName(QStringLiteral("tabPage"));
     auto* contactsLayout = new QVBoxLayout(contactsTab);
-    contactsLayout->addWidget(new QLabel(QStringLiteral("Мои контакты")));
+    contactsLayout->setContentsMargins(9, 11, 9, 9);
+    contactsLayout->setSpacing(6);
+    contactsLayout->addWidget(sectionLabel(QStringLiteral("Мои контакты")));
     contactsList_ = new QListWidget;
     contactsLayout->addWidget(contactsList_, 1);
     auto* deleteContactButton = new QPushButton(QStringLiteral("Удалить выбранный контакт"));
+    decorateButton(deleteContactButton, "danger", "cross");
     deleteContactButton->setToolTip(QStringLiteral(
         "Потребуется подтверждение. Переписка и старые комнаты сохранятся."));
     contactsLayout->addWidget(deleteContactButton);
-    contactsLayout->addWidget(new QLabel(QStringLiteral("Поиск пользователей")));
+    contactsLayout->addWidget(sectionLabel(QStringLiteral("Поиск пользователей")));
     searchInput_ = new QLineEdit;
     searchInput_->setPlaceholderText(QStringLiteral("От 2 строчных латинских букв"));
     auto* searchButton = new QPushButton(QStringLiteral("Найти"));
+    decorateButton(searchButton, "secondary", "search");
     searchResults_ = new QListWidget;
     searchResults_->setMaximumHeight(130);
     auto* addButton = new QPushButton(QStringLiteral("Отправить заявку выбранному"));
+    decorateButton(addButton, "primary", "plus");
     contactsLayout->addWidget(searchInput_);
     contactsLayout->addWidget(searchButton);
     contactsLayout->addWidget(searchResults_);
     contactsLayout->addWidget(addButton);
-    sidebar->addTab(contactsTab, QStringLiteral("Контакты"));
+    sidebar->addTab(contactsTab, uiIcon("contacts"), QStringLiteral("Контакты"));
     connect(searchButton, &QPushButton::clicked, this, &MainWindow::searchUsers);
     connect(searchInput_, &QLineEdit::returnPressed, this, &MainWindow::searchUsers);
     connect(addButton, &QPushButton::clicked, this, &MainWindow::sendContactRequest);
     connect(deleteContactButton, &QPushButton::clicked, this, &MainWindow::removeContact);
 
     auto* requestsTab = new QWidget;
+    requestsTab->setObjectName(QStringLiteral("tabPage"));
     auto* requestsLayout = new QVBoxLayout(requestsTab);
-    requestsLayout->addWidget(new QLabel(QStringLiteral("Входящие заявки")));
+    requestsLayout->setContentsMargins(9, 11, 9, 9);
+    requestsLayout->setSpacing(6);
+    requestsLayout->addWidget(sectionLabel(QStringLiteral("Входящие заявки")));
     incomingList_ = new QListWidget;
     requestsLayout->addWidget(incomingList_, 1);
     auto* acceptButton = new QPushButton(QStringLiteral("Принять"));
+    decorateButton(acceptButton, "primary", "check");
     auto* rejectButton = new QPushButton(QStringLiteral("Отклонить"));
+    decorateButton(rejectButton, "danger", "cross");
     requestsLayout->addWidget(acceptButton);
     requestsLayout->addWidget(rejectButton);
-    requestsLayout->addWidget(new QLabel(QStringLiteral("Исходящие заявки")));
+    requestsLayout->addWidget(sectionLabel(QStringLiteral("Исходящие заявки")));
     outgoingList_ = new QListWidget;
     requestsLayout->addWidget(outgoingList_, 1);
-    sidebar->addTab(requestsTab, QStringLiteral("Заявки"));
+    sidebar->addTab(requestsTab, uiIcon("requests"), QStringLiteral("Заявки"));
     connect(acceptButton, &QPushButton::clicked, this, [this]{ actOnRequest(true); });
     connect(rejectButton, &QPushButton::clicked, this, [this]{ actOnRequest(false); });
 
     auto* roomsTab = new QWidget;
+    roomsTab->setObjectName(QStringLiteral("tabPage"));
     auto* roomsLayout = new QVBoxLayout(roomsTab);
-    roomsLayout->addWidget(new QLabel(QStringLiteral("Секретные комнаты")));
+    roomsLayout->setContentsMargins(9, 11, 9, 9);
+    roomsLayout->setSpacing(6);
+    roomsLayout->addWidget(sectionLabel(QStringLiteral("Секретные комнаты")));
     roomsList_ = new QListWidget;
-    auto* newRoom = new QPushButton(QStringLiteral("+ Создать комнату"));
+    auto* newRoom = new QPushButton(QStringLiteral("Создать комнату"));
+    decorateButton(newRoom, "primary", "plus");
     roomsLayout->addWidget(roomsList_, 1);
     roomsLayout->addWidget(newRoom);
-    sidebar->addTab(roomsTab, QStringLiteral("Комнаты"));
+    sidebar->addTab(roomsTab, uiIcon("rooms"), QStringLiteral("Комнаты"));
     connect(newRoom, &QPushButton::clicked, this, &MainWindow::createRoom);
     connect(roomsList_, &QListWidget::itemClicked, this, [this](QListWidgetItem* item) {
         openRoom(decodeItem(item));
@@ -317,48 +357,58 @@ void MainWindow::buildUi() {
 
     splitter->addWidget(sidebar);
     auto* right = new QWidget;
+    right->setObjectName(QStringLiteral("chatPanel"));
     auto* rightLayout = new QVBoxLayout(right);
-    rightLayout->setSpacing(10);
+    rightLayout->setContentsMargins(12, 10, 12, 10);
+    rightLayout->setSpacing(7);
     auto* roomHeader = new QHBoxLayout;
     roomTitle_ = new QLabel(QStringLiteral("Выберите комнату"));
     roomTitle_->setObjectName(QStringLiteral("pageTitle"));
+    roomTitle_->setWordWrap(true);
     discardButton_ = new QPushButton(QStringLiteral("Удалить недоступные"));
+    decorateButton(discardButton_, "danger", "cross");
     discardButton_->setToolTip(QStringLiteral(
         "Только вручную: удаляет из очереди пакеты, для которых не удалось проверить HMAC. "
         "Это необратимо, если ключ от прежнего сеанса уже утрачен."));
     discardButton_->setEnabled(false);
     closeButton_ = new QPushButton(QStringLiteral("Закрыть комнату"));
+    decorateButton(closeButton_, "secondary", "rooms");
     closeButton_->setToolTip(QStringLiteral(
         "Закрывает комнату для обоих участников. Для обычного переключения "
         "просто выберите другой чат слева."));
     roomHeader->addWidget(roomTitle_, 1);
-    roomHeader->addWidget(discardButton_);
-    roomHeader->addWidget(closeButton_);
     rightLayout->addLayout(roomHeader);
+    auto* roomActions = new QHBoxLayout;
+    roomActions->addStretch();
+    roomActions->addWidget(discardButton_);
+    roomActions->addWidget(closeButton_);
+    rightLayout->addLayout(roomActions);
     connect(closeButton_, &QPushButton::clicked, this, [this]{ closeRoom(); });
     connect(discardButton_, &QPushButton::clicked, this, &MainWindow::discardUndecryptable);
     keyStatus_ = new QLabel(QStringLiteral("Выберите комнату, чтобы подключиться."));
+    keyStatus_->setObjectName(QStringLiteral("keyStatus"));
+    keyStatus_->setTextInteractionFlags(Qt::TextSelectableByMouse);
     keyStatus_->setWordWrap(true);
     rightLayout->addWidget(keyStatus_);
-    auto* caution = new QLabel(QStringLiteral(
-        "⚠ DH согласован автоматически, но личность собеседника не проверена. "
-        "Код сверху можно сравнить по независимому каналу, если нужна защита от подмены."));
-    caution->setWordWrap(true);
-    caution->setStyleSheet(QStringLiteral("color: #ffcf85; font-weight: 600;"));
-    rightLayout->addWidget(caution);
     chat_ = new QTextBrowser;
+    chat_->setObjectName(QStringLiteral("chatView"));
+    chat_->document()->setDocumentMargin(6);
     chat_->setOpenExternalLinks(false);
     chat_->setOpenLinks(false);
     connect(chat_, &QTextBrowser::anchorClicked, this, &MainWindow::saveAttachmentFromChat);
     rightLayout->addWidget(chat_, 1);
     auto* composer = new ChatComposer;
     compose_ = composer;
+    compose_->setObjectName(QStringLiteral("composer"));
     compose_->setPlaceholderText(QStringLiteral("Введите сообщение…"));
     compose_->setToolTip(QStringLiteral("Enter — отправить; Shift+Enter — новая строка"));
-    compose_->setMaximumHeight(100);
+    compose_->setMinimumHeight(48);
+    compose_->setMaximumHeight(76);
     auto* composeRow = new QHBoxLayout;
     sendButton_ = new QPushButton(QStringLiteral("Отправить"));
-    attachButton_ = new QPushButton(QStringLiteral("📎 Файл"));
+    decorateButton(sendButton_, "primary", "send");
+    attachButton_ = new QPushButton(QStringLiteral("Файл"));
+    decorateButton(attachButton_, "secondary", "file");
     attachButton_->setToolTip(QStringLiteral("Прикрепить файл до 50 МиБ; отправка по Enter или кнопке «Отправить»"));
     composeRow->addWidget(attachButton_);
     composeRow->addWidget(compose_, 1);
@@ -367,11 +417,13 @@ void MainWindow::buildUi() {
     // The file picker stages an attachment only. No network or encryption work
     // starts until the user presses Send or Enter.
     selectedFileBar_ = new QWidget;
+    selectedFileBar_->setObjectName(QStringLiteral("selectedFileBar"));
     auto* selectedFileLayout = new QHBoxLayout(selectedFileBar_);
     selectedFileLayout->setContentsMargins(10, 4, 10, 4);
     selectedFileLabel_ = new QLabel;
     selectedFileLabel_->setTextInteractionFlags(Qt::TextSelectableByMouse);
-    removeFileButton_ = new QPushButton(QStringLiteral("Убрать ✕"));
+    removeFileButton_ = new QPushButton(QStringLiteral("Убрать"));
+    decorateButton(removeFileButton_, "secondary", "cross");
     removeFileButton_->setToolTip(QStringLiteral("Убрать прикреплённый файл без отправки"));
     selectedFileLayout->addWidget(selectedFileLabel_, 1);
     selectedFileLayout->addWidget(removeFileButton_);
@@ -387,6 +439,7 @@ void MainWindow::buildUi() {
     sendProgress_->hide();
     sendProgressLabel_->hide();
     cancelSendButton_ = new QPushButton(QStringLiteral("Отменить отправку"));
+    decorateButton(cancelSendButton_, "danger", "cross");
     cancelSendButton_->hide();
     sendTransferRow->addWidget(sendProgressLabel_);
     sendTransferRow->addWidget(sendProgress_, 1);
@@ -401,11 +454,13 @@ void MainWindow::buildUi() {
     receiveProgress_->hide();
     receiveProgressLabel_->hide();
     cancelReceiveButton_ = new QPushButton(QStringLiteral("Приостановить получение"));
+    decorateButton(cancelReceiveButton_, "secondary");
     cancelReceiveButton_->hide();
     receiveTransferRow->addWidget(receiveProgressLabel_);
     receiveTransferRow->addWidget(receiveProgress_, 1);
     receiveTransferRow->addWidget(cancelReceiveButton_);
     discardReceiveButton_ = new QPushButton(QStringLiteral("Удалить неполный"));
+    decorateButton(discardReceiveButton_, "danger", "cross");
     discardReceiveButton_->setToolTip(QStringLiteral(
         "Безвозвратно отменить этот пакет у отправителя и очистить локальные фрагменты"));
     discardReceiveButton_->hide();
@@ -424,7 +479,8 @@ void MainWindow::buildUi() {
     splitter->setStretchFactor(0, 0);
     splitter->setStretchFactor(1, 1);
     dashLayout->addWidget(splitter, 1);
-    statusLabel_ = new QLabel(QStringLiteral("Сервер: %1").arg(api_.baseUrl()));
+    statusLabel_ = new QLabel(QStringLiteral("Готово"));
+    statusLabel_->setObjectName(QStringLiteral("statusBar"));
     statusLabel_->setWordWrap(true);
     dashLayout->addWidget(statusLabel_);
     pages_->addWidget(dashboard);
@@ -436,13 +492,18 @@ void MainWindow::buildUi() {
 
 void MainWindow::notice(const QString& message, bool error) {
     if (statusLabel_) {
-        statusLabel_->setText(clip(message, 240));
+        statusLabel_->setText(clip(hideEndpoint(message, api_.baseUrl()), 240));
         statusLabel_->setStyleSheet(error ? QStringLiteral("color: #ff9292;")
                                           : QStringLiteral("color: #a4c4ea;"));
     }
 }
 
 void MainWindow::authenticate(bool registration) {
+    if (!api_.configurationError().isEmpty()) {
+        QMessageBox::warning(this, QStringLiteral("Ошибка подключения"),
+            QStringLiteral("Некорректная конфигурация подключения к серверу. Проверьте HYRO_SERVER_URL."));
+        return;
+    }
     const QString login = loginInput_->text().trimmed();
     QString password = passwordInput_->text();
     if (login.size() < 3 || password.toUtf8().size() < 10) {
@@ -459,7 +520,7 @@ void MainWindow::authenticate(bool registration) {
             passwordInput_->clear();
             if (!response.ok()) {
                 pass.fill(QChar(u'\0'));
-                QMessageBox::warning(this, QStringLiteral("Ошибка входа"), response.error);
+                QMessageBox::warning(this, QStringLiteral("Ошибка входа"), hideEndpoint(response.error, api_.baseUrl()));
                 return;
             }
             const QString token = idFrom(response.data, "token");
@@ -479,7 +540,7 @@ void MainWindow::authenticate(bool registration) {
             if (!response.ok()) {
                 authButton_->setEnabled(true);
                 passwordInput_->clear();
-                QMessageBox::warning(this, QStringLiteral("Ошибка регистрации"), response.error);
+                QMessageBox::warning(this, QStringLiteral("Ошибка регистрации"), hideEndpoint(response.error, api_.baseUrl()));
             } else {
                 logIn(password);
             }
@@ -501,7 +562,7 @@ void MainWindow::signedIn(const QString& token, QString password) {
             password.fill(QChar(u'\0'));
             api_.post(QStringLiteral("/api/auth/logout"), {}, [](const ApiResponse&){});
             api_.clearToken();
-            QMessageBox::warning(this, QStringLiteral("Сессия"), result.error);
+            QMessageBox::warning(this, QStringLiteral("Сессия"), hideEndpoint(result.error, api_.baseUrl()));
             return;
         }
         myId_ = idFrom(result.data, "id");
@@ -714,7 +775,7 @@ void MainWindow::removeContact() {
                 [this, account, login](const ApiResponse& response) {
         if (account != accountVersion_) return;
         if (!response.ok()) {
-            QMessageBox::warning(this, QStringLiteral("Удаление контакта"), response.error);
+            QMessageBox::warning(this, QStringLiteral("Удаление контакта"), hideEndpoint(response.error, api_.baseUrl()));
             return;
         }
         notice(QStringLiteral("Контакт @%1 удалён. История сохранена.").arg(login));
@@ -1266,8 +1327,7 @@ void MainWindow::fetchPeerKey() {
             bothKeysReady_ = true;
             refreshKeyUi();
             appendMessage(QStringLiteral("Система"),
-                          QStringLiteral("DH-сеанс согласован. Сообщения и файлы доступны. "
-                                         "Личность собеседника не проверена; код DH показан сверху."), false);
+                          QStringLiteral("DH-сеанс согласован. Сообщения и файлы доступны."), false);
             showStagedProgress();
             tryStartReadyPacket();
             pollFragments();
@@ -1287,7 +1347,7 @@ void MainWindow::refreshKeyUi() {
     const bool ready = crypto_ && crypto_->ready() && !sessionEpoch_.isEmpty();
     if (ready && contactActive_) {
         keyStatus_->setText(QStringLiteral(
-            "DH-код: %1 • сеанс %2 • личность собеседника НЕ проверена")
+            "DH-код: %1 • сеанс %2")
             .arg(crypto_->verificationCode(), sessionEpoch_.left(8)));
     }
     sendButton_->setEnabled(canSendSecurely() && !sending_);
@@ -1361,8 +1421,9 @@ void MainWindow::renderMessage(const ChatLine& entry) {
             html += QStringLiteral("<br><span>%1</span>")
                         .arg(entry.body.toHtmlEscaped().replace(u'\n', QStringLiteral("<br>")));
     }
+    // Flat message layout: keep the original author, timestamp and content.
     chat_->append(QStringLiteral("<p><span style='color:%1'><b>%2</b></span> "
-                                  "<span style='color:#8292a6'>%3</span><br>%4</p>")
+                                  "<span style='color:#a6c6da'>%3</span><br>%4</p>")
                       .arg(color, entry.who.toHtmlEscaped(), entry.timestamp.toHtmlEscaped(), html));
     chat_->verticalScrollBar()->setValue(chat_->verticalScrollBar()->maximum());
 }

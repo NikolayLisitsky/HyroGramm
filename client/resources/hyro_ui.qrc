@@ -1,0 +1,21 @@
+<RCC>
+  <qresource prefix="/hyro">
+    <file>arrow.png</file>
+    <file>check-disabled.png</file>
+    <file>check-off.png</file>
+    <file>check-on.png</file>
+    <file>check.png</file>
+    <file>contacts.png</file>
+    <file>cross.png</file>
+    <file>file.png</file>
+    <file>hyrogramm.png</file>
+    <file>logout.png</file>
+    <file>plus.png</file>
+    <file>refresh.png</file>
+    <file>requests.png</file>
+    <file>rooms.png</file>
+    <file>search.png</file>
+    <file>send.png</file>
+    <file>glass.qss</file>
+  </qresource>
+</RCC>

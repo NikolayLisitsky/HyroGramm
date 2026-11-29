@@ -146,7 +146,17 @@ if(HYROGRAMM_BUILD_APPS)
             client/src/ChatCrypto.cpp
             client/src/AttachmentCodec.cpp
             client/src/LocalHistoryStore.cpp
-            client/src/MainWindow.cpp)
+            client/src/MainWindow.cpp
+            client/resources/hyro_ui.qrc)
+        set_target_properties(HyroGrammClient PROPERTIES AUTORCC ON)
+        if(WIN32)
+            enable_language(RC)
+            configure_file(client/resources/hyrogramm.rc.in
+                "${CMAKE_CURRENT_BINARY_DIR}/hyrogramm.rc" @ONLY)
+            target_sources(HyroGrammClient PRIVATE "${CMAKE_CURRENT_BINARY_DIR}/hyrogramm.rc")
+            set_property(SOURCE "${CMAKE_CURRENT_BINARY_DIR}/hyrogramm.rc" APPEND PROPERTY
+                OBJECT_DEPENDS "${CMAKE_CURRENT_SOURCE_DIR}/client/resources/hyrogramm.ico")
+        endif()
         target_include_directories(HyroGrammClient PRIVATE client/include)
         target_compile_definitions(HyroGrammClient PRIVATE NOMINMAX HYROGRAMM_VERSION="${PROJECT_VERSION}")
         target_link_libraries(HyroGrammClient PRIVATE
