@@ -203,6 +203,11 @@ void MainWindow::buildUi() {
     brand->setObjectName(QStringLiteral("brand"));
     brand->setAlignment(Qt::AlignCenter);
     form->addWidget(brand);
+    auto* subtitle = new QLabel(QStringLiteral("Учебный защищённый мессенджер"));
+    subtitle->setAlignment(Qt::AlignCenter);
+    subtitle->setObjectName(QStringLiteral("subtitle"));
+    subtitle->setWordWrap(true);
+    form->addWidget(subtitle);
     form->addSpacing(8);
     loginInput_ = new QLineEdit;
     loginInput_->setPlaceholderText(QStringLiteral("Логин (латиница, строчные буквы)"));
@@ -287,7 +292,7 @@ void MainWindow::buildUi() {
     contactsLayout->addWidget(deleteContactButton);
     contactsLayout->addWidget(sectionLabel(QStringLiteral("Поиск пользователей")));
     searchInput_ = new QLineEdit;
-    searchInput_->setPlaceholderText(QStringLiteral("От 2 строчных латинских букв"));
+    searchInput_->setPlaceholderText(QStringLiteral("Логин: буквы, цифры, _ (от 2)"));
     auto* searchButton = new QPushButton(QStringLiteral("Найти"));
     decorateButton(searchButton, "secondary", "search");
     searchResults_ = new QListWidget;
@@ -707,10 +712,12 @@ void MainWindow::refreshRooms() {
 void MainWindow::searchUsers() {
     const QString prefix = searchInput_->text().trimmed();
     if (prefix.size() < 2 || prefix.size() > 32 ||
+        prefix.front() < QChar(u'a') || prefix.front() > QChar(u'z') ||
         !std::all_of(prefix.cbegin(), prefix.cend(), [](QChar c) {
-            return c.unicode() >= 0x61 && c.unicode() <= 0x7a;
+            return (c >= QChar(u'a') && c <= QChar(u'z')) ||
+                   (c >= QChar(u'0') && c <= QChar(u'9')) || c == QChar(u'_');
         })) {
-        notice(QStringLiteral("Для поиска введите 2–32 строчные латинские буквы."), true);
+        notice(QStringLiteral("Введите 2–32 символа: первая — строчная латинская буква, далее буквы, цифры или _."), true);
         return;
     }
     api_.get(QStringLiteral("/api/users/search?prefix=")
