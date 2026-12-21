@@ -18,8 +18,6 @@ struct RoomOptions {
     QString padding;
 };
 
-// Identity is verified by comparing a session authentication code over a
-// trusted, independent channel. DH alone does not authenticate either peer.
 struct OpenedChatPacket {
     bool isAttachment = false;
     QString text;
@@ -45,16 +43,13 @@ public:
     ~ChatCrypto();
 
     void reset() noexcept;
-    [[nodiscard]] QString startExchange(); // 768 lowercase hex characters
+    [[nodiscard]] QString startExchange();
     void finishExchange(const QString& peerHex, const QByteArray& keyContext,
                         const QByteArray& expectedContext,
                         const QByteArray& epoch = {});
     [[nodiscard]] bool ready() const noexcept { return sessionKey_.size() == 32; }
     [[nodiscard]] QString peerFingerprint() const { return peerFingerprint_; }
-    // Must match on BOTH clients for identical room, epoch, and DH public keys.
-    // Compare via a trustworthy independent channel before enabling messaging.
     [[nodiscard]] QString verificationCode() const { return verificationCode_; }
-    // A detached copy of the DH-derived session; independent of room changes.
     [[nodiscard]] SessionSnapshot snapshot() const;
     [[nodiscard]] static QByteArray sealAttachmentDetached(
         const AttachmentPayload& file, const RoomOptions& options,
@@ -84,4 +79,4 @@ private:
     QString verificationCode_;
 };
 
-} // namespace hyro::client
+}

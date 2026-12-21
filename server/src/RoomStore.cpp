@@ -59,8 +59,6 @@ RoomCreateResult RoomStore::create(qint64 creatorId, const QString& peerLogin,
     const qint64 low = std::min(creatorId, other);
     const qint64 high = std::max(creatorId, other);
 
-    // Each room has a distinct room_id and independent volatile DH state and AMQP inbox.
-    // The INSERT checks accepted contacts atomically in the same SQL statement.
     QSqlQuery q(db_);
     if (!q.prepare(QStringLiteral(
         "INSERT INTO secret_rooms(creator_id, peer_id, cipher, mode, padding) "
@@ -83,7 +81,6 @@ RoomCreateResult RoomStore::create(qint64 creatorId, const QString& peerLogin,
         return RoomCreateResult::Failed;
     }
     if (q.next()) { if (created) *created = readRoom(q); return RoomCreateResult::Created; }
-    // No INSERT row means the users are not currently accepted contacts.
     return RoomCreateResult::NotContact;
 }
 
@@ -176,4 +173,4 @@ bool RoomStore::openForPair(qint64 userId, qint64 otherUserId, QList<qint64>* id
     return true;
 }
 
-} // namespace hyro::server
+}

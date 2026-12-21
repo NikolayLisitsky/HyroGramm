@@ -31,4 +31,4 @@ inline bool parsePositiveId(const QString& text, qint64* result) {
     return true;
 }
 
-} // namespace hyro::server
+}

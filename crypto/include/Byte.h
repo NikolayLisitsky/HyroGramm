@@ -34,10 +34,9 @@ INFO permutations_by_bytes(INFO_SPAN value,
 INFO xor_vectors(INFO_SPAN lhs, INFO_SPAN rhs);
 void xor_in_place(INFO& lhs, INFO_SPAN rhs);
 
-// Прибавление беззнакового числа к байтовому значению в big-endian виде
-// по модулю 2^(8 * value.size()).
+
 INFO add_number_to_bytes(INFO_SPAN value, std::uint64_t number);
 
 void add_bytes_in_place(INFO& state, INFO_SPAN delta);
 
-} // namespace bit_op
+}

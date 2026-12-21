@@ -46,7 +46,6 @@ RabbitRelay::RabbitRelay(Config config, QObject* parent)
 }
 
 RabbitRelay::~RabbitRelay() {
-    // The channel must be destroyed before its connection.
     channel_.reset();
     connection_.reset();
     socket_.abort();
@@ -75,11 +74,8 @@ void RabbitRelay::onReady(AMQP::Connection*) {
         lastError_ = QString::fromUtf8(message);
         scheduleReconnect();
     });
-    channel_->setQos(1536); // safety bound: encrypted chunks are now ACKed once persisted to SQLite
+    channel_->setQos(1536);
     channel_->onReady([this] {
-        // A successful publish() call only writes AMQP frames locally.
-        // Do not report success to the HTTP sender until the broker confirms
-        // persistence/routing of this individual fragment.
         channel_->confirmSelect()
             .onSuccess([this] {
                 ready_ = true;
@@ -115,7 +111,7 @@ void RabbitRelay::drainSocket() {
     if (!connection_) return;
     while (!incoming_.isEmpty()) {
         const size_t consumed = connection_->parse(incoming_.data(), static_cast<size_t>(incoming_.size()));
-        if (consumed == 0) break; // incomplete AMQP frame
+        if (consumed == 0) break;
         if (consumed > static_cast<size_t>(incoming_.size())) {
             scheduleReconnect();
             return;
@@ -129,14 +125,10 @@ void RabbitRelay::scheduleReconnect() {
     if (reconnectScheduled_) return;
     reconnectScheduled_ = true;
     QTimer::singleShot(1200, this, [this] {
-        // Never destroy an AMQP object from within one of its callbacks.
         channel_.reset();
         connection_.reset();
         incoming_.clear();
-        deliveries_.clear(); // unacked messages will be redelivered by RabbitMQ
-        // Confirm sequence numbers belong to a channel instance, not a socket.
-        // Unconfirmed sends may or may not have reached RabbitMQ; retries are
-        // safe at the packet/index level and receiver deduplicates chunks.
+        deliveries_.clear();
         for (auto it = unconfirmedPublications_.cbegin();
              it != unconfirmedPublications_.cend(); ++it)
             publicationStates_.remove(it.value());
@@ -177,9 +169,6 @@ bool RabbitRelay::ensureInbox(qint64 roomId, qint64 recipientId, bool subscribe)
         return false;
     }
 
-    // A producer is never allowed to consume from the recipient's queue.
-    // The durable queue retains messages at the broker until the recipient
-    // actually fetches them. An offline recipient need not join the DH session.
     if (!subscribe) return true;
     if (subscribed_.contains(name)) return true;
     if (subscribing_.contains(name)) return false;
@@ -227,7 +216,6 @@ void RabbitRelay::confirmPublication(uint64_t tag, bool multiple, bool accepted)
         if (accepted) {
             publicationStates_.insert(key, PublishState::Confirmed);
             recentConfirmations_.enqueue(key);
-            // Keep a bounded idempotency window for HTTP retries.
             while (recentConfirmations_.size() > 8192) {
                 const QString old = recentConfirmations_.dequeue();
                 if (publicationStates_.value(old) == PublishState::Confirmed)
@@ -280,7 +268,6 @@ void RabbitRelay::cancelPacket(qint64 roomId, qint64 recipientId,
     cancelledPackets_[queue].insert(packetId);
     auto it = deliveries_.find(queue);
     if (it == deliveries_.end() || !ready()) return;
-    // Only ACK the cancelled packet. Never purge other messages in the inbox.
     it.value().removeIf([&](const Receipt& item) {
         if (item.fragment.value(QStringLiteral("packet_id")).toString() != packetId)
             return false;
@@ -296,7 +283,7 @@ void RabbitRelay::receive(const QString& queue, const AMQP::Message& message,
                           uint64_t deliveryTag) {
     if (!channel_) return;
     if (message.bodySize() > static_cast<size_t>(kMaxQueuedFragmentBytes)) {
-        channel_->reject(deliveryTag); // malformed or oversized broker entry
+        channel_->reject(deliveryTag);
         return;
     }
     const QByteArray bytes(message.body(), static_cast<qsizetype>(message.bodySize()));
@@ -316,8 +303,6 @@ void RabbitRelay::receive(const QString& queue, const AMQP::Message& message,
     }
     const QString packetId = doc.object().value(QStringLiteral("packet_id")).toString();
     if (isCancelled(room, recipient, packetId)) {
-        // Cancelled packet fragments arriving after the cancellation are
-        // acknowledged individually; other packets are never removed.
         channel_->ack(deliveryTag);
         return;
     }
@@ -342,8 +327,6 @@ QJsonArray RabbitRelay::pending(qint64 roomId, qint64 recipientId, int limit) co
     const auto it = deliveries_.constFind(queue);
     if (it == deliveries_.cend() || it.value().isEmpty()) return result;
     const auto& list = it.value();
-    // Round-robin reads allow other fragments to progress while receipts
-    // await ACK. Clients ACK each fragment after durable SQLite staging.
     const qsizetype count = list.size();
     const qsizetype start = pendingOffsets_.value(queue) % count;
     const qsizetype batch = std::min(qsizetype(std::clamp(limit, 1, 32)), count);
@@ -365,7 +348,6 @@ bool RabbitRelay::acknowledge(qint64 roomId, qint64 recipientId,
     for (auto& item : it.value()) {
         if (item.receiptId != receiptId) continue;
         if (!channel_->ack(item.deliveryTag)) return false;
-        // Remove our controlled ciphertext copy immediately after AMQP acknowledgement.
         it.value().removeIf([&](const Receipt& r) { return r.receiptId == receiptId; });
         if (it.value().isEmpty()) {
             pendingOffsets_.remove(queueName(roomId, recipientId));
@@ -391,4 +373,4 @@ void RabbitRelay::dropRoom(qint64 roomId, qint64 creatorId, qint64 peerId) {
     purgeLocal(queueName(roomId, peerId));
 }
 
-} // namespace hyro::server
+}

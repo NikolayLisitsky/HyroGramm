@@ -222,7 +222,6 @@ void MainWindow::buildUi() {
     form->addWidget(registration_);
     form->addWidget(authButton_);
     authOuter->addWidget(authForm, 0, Qt::AlignHCenter);
-    // Display a configuration error only when the endpoint is invalid.
     if (!api_.configurationError().isEmpty()) {
         auto* authWarning = new QLabel(QStringLiteral(
             "Некорректная конфигурация подключения к серверу. Проверьте HYRO_SERVER_URL."));
@@ -419,8 +418,6 @@ void MainWindow::buildUi() {
     composeRow->addWidget(compose_, 1);
     composeRow->addWidget(sendButton_);
 
-    // The file picker stages an attachment only. No network or encryption work
-    // starts until the user presses Send or Enter.
     selectedFileBar_ = new QWidget;
     selectedFileBar_->setObjectName(QStringLiteral("selectedFileBar"));
     auto* selectedFileLayout = new QHBoxLayout(selectedFileBar_);
@@ -606,8 +603,6 @@ void MainWindow::logout() {
     seenAckIds_.clear();
     ackBusy_ = false;
     resetRoomState();
-    // Logging out invalidates the bearer token and its server DH sessions.
-    // Local plaintext history and keys are scoped to this login only.
     roomCrypto_.clear();
     roomEpoch_.clear();
     bothKeysReady_ = false;
@@ -843,8 +838,6 @@ void MainWindow::pollContactEvents() {
                     break;
                 }
                 if (discardIncomplete && inserted) {
-                    // The server invalidated pending deliveries for this pair.
-                    // Only incomplete fragments are discarded, never old messages.
                     roomPackets_.remove(eventRoom);
                     if (eventRoom == roomId_) {
                         packets_.clear();
@@ -859,7 +852,7 @@ void MainWindow::pollContactEvents() {
                     if (eventRoom == roomId_) renderMessage(line);
                 }
             }
-            if (!saved) break;  // Retry with the same event cursor.
+            if (!saved) break;
             lastContactEventId_ = eventId;
             newEvents = true;
         }
@@ -878,8 +871,6 @@ void MainWindow::setContactAvailability(bool active) {
     if (roomId_.isEmpty() || contactActive_ == active) return;
     contactActive_ = active;
     if (!active) {
-        // The server has already revoked access for both peers. Cancel local
-        // sending and discard volatile DH state, but never touch SQLite history.
         cancelBackgroundJobs();
         ++outboundGeneration_;
         ++roomVersion_;
@@ -962,14 +953,10 @@ QString MainWindow::roomPath(const QString& suffix) const {
 }
 
 void MainWindow::resetRoomState() {
-    // Switching the active room while an in-flight fragment stream is still
-    // running must not strand the recipient waiting for an incomplete packet.
     if (sending_ && !outboundPacketId_.isEmpty())
         requestOutboundCancellation(roomId_, outboundPacketId_);
     cancelBackgroundJobs();
     ++outboundGeneration_;
-    // Save transient per-room transport state before changing the view. Never
-    // wipe the DH/session key or message history on an ordinary UI switch.
     if (!roomId_.isEmpty()) {
         roomEpoch_.insert(roomId_, sessionEpoch_);
         roomPackets_.insert(roomId_, std::move(packets_));
@@ -1006,7 +993,7 @@ void MainWindow::resetRoomState() {
     contactActive_ = true;
     roomTitle_->setText(QStringLiteral("Выберите комнату"));
     keyStatus_->setText(QStringLiteral("Не подключено"));
-    chat_->clear();  // Clear only the view; roomHistory_ remains untouched.
+    chat_->clear();
     sendButton_->setEnabled(false);
     attachButton_->setEnabled(false);
     compose_->setEnabled(false);
@@ -1021,7 +1008,7 @@ void MainWindow::dropCachedRoom(const QString& id) {
     undecryptablePackets_.remove(id);
     publishedRoomKeys_.remove(id);
     roomHistory_.remove(id);
-    historyLoaded_.remove(id); // Local SQLite copy remains until explicitly deleted.
+    historyLoaded_.remove(id);
     roomPackets_.remove(id);
     roomCompleted_.remove(id);
 }
@@ -1055,7 +1042,6 @@ void MainWindow::disconnectRoom(const QString& id) {
         publishedRoomKeys_.remove(id);
         roomPackets_.remove(id);
         roomCompleted_.remove(id);
-        // Deleting an active DH session is not deletion of its saved history.
         notice(QStringLiteral("Отключились от комнаты #%1. Кликните по ней для повторного входа.").arg(id));
     });
 }
@@ -1084,8 +1070,6 @@ void MainWindow::openRoom(const QJsonObject& room) {
     bothKeysReady_ = false;
     packets_ = roomPackets_.take(nextId);
     completed_ = roomCompleted_.take(nextId);
-    // Recover chunks already acknowledged to RabbitMQ, with authenticated
-    // local SQLite encryption. Never ACK before this transaction commits.
     QList<StagedFragment> persisted;
     QString stagingError;
     if (!historyStore_.loadStagedRoom(nextId, &persisted, &stagingError)) {
@@ -1119,7 +1103,7 @@ void MainWindow::openRoom(const QJsonObject& room) {
                          .arg(roomId_, options_.cipher, options_.mode, options_.padding));
     if (!renderRoomHistory()) {
         resetRoomState();
-        return; // Never continue with a room whose saved history fails integrity checks.
+        return;
     }
     discardButton_->setEnabled(!undecryptablePackets_.value(roomId_).isEmpty());
     keyStatus_->setText(QStringLiteral("Проверяем DH-сеанс комнаты…"));
@@ -1154,12 +1138,8 @@ void MainWindow::joinActiveRoom(quint64 version) {
         }
         const QString actualEpoch = idFrom(response.data.value(QStringLiteral("session")).toObject(), "epoch");
         if (!sessionEpoch_.isEmpty() && !actualEpoch.isEmpty() && actualEpoch != sessionEpoch_) {
-            // The server invalidated DH (explicit leave/logout/new login).
-            // Old chat messages stay visible, but old keys must not be reused.
             archiveActiveKey();
             publishedRoomKeys_.remove(roomId_);
-            // Preserve completed packet IDs across DH generations to reject replays.
-            // Pending ciphertext is still present in RabbitMQ and will be retried.
             appendMessage(QStringLiteral("Система"),
                           QStringLiteral("Сервер обновил DH-сеанс. Создаётся новый ключ; "
                                          "старые сообщения в истории сохранены."), false);
@@ -1193,7 +1173,7 @@ void MainWindow::publishOwnKey() {
     try {
         const QString pub = crypto_->startExchange();
         bothKeysReady_ = false;
-        publishedRoomKeys_.insert(publishingRoom); // also marks in-flight publishes
+        publishedRoomKeys_.insert(publishingRoom);
         keyStatus_->setText(QStringLiteral("Ожидание DH-ключа второго участника…"));
         api_.post(roomPath(QStringLiteral("/dh/public-key")),
                   QJsonObject{{"public_key_hex", pub}},
@@ -1220,7 +1200,6 @@ void MainWindow::archiveActiveKey() {
     if (crypto_ && crypto_->ready() && !sessionEpoch_.isEmpty()) {
         auto& archive = previousRoomKeys_[roomId_];
         archive.append(PreviousKey{sessionEpoch_, crypto_});
-        // Keep a small bounded number of historical keys, only in process memory.
         while (archive.size() > 4) archive.removeFirst();
     }
     crypto_ = QSharedPointer<ChatCrypto>::create();
@@ -1231,14 +1210,12 @@ void MainWindow::rotateLocalKeys(const QString& epoch) {
     if (roomId_.isEmpty() || epoch.isEmpty()) return;
     cancelBackgroundJobs();
     ++outboundGeneration_;
-    ++roomVersion_; // invalidate outstanding replies of previous key generation
+    ++roomVersion_;
     archiveActiveKey();
     sessionEpoch_ = epoch;
     roomEpoch_.insert(roomId_, epoch);
     publishedRoomKeys_.remove(roomId_);
     bothKeysReady_ = false;
-    // The old key must survive to verify still-queued ciphertext.
-    // Do not reset completed IDs: replays may arrive after a rotation.
     outbound_.clear();
     outboundText_.clear();
     outboundAttachment_ = {};
@@ -1269,8 +1246,6 @@ void MainWindow::checkSession() {
         sessionBusy_ = false;
         if (leaving_) return;
         if (response.status == 404) {
-            // A deleted contact still has an old room, visible as read-only.
-            // Refresh its actual state instead of erasing the chat view.
             refreshRooms();
             pollContactEvents();
             return;
@@ -1289,7 +1264,6 @@ void MainWindow::checkSession() {
             return;
         }
         bothKeysReady_ = session.value("both_keys_published").toBool();
-        // A missing peer DH key or epoch rotation must stop an in-progress send.
         if (sending_ && !bothKeysReady_) {
             cancelOutboundTransfer();
             notice(QStringLiteral("DH-сеанс больше не готов. Отправка остановлена."), true);
@@ -1318,7 +1292,7 @@ void MainWindow::fetchPeerKey() {
             rotateLocalKeys(epoch);
             return;
         }
-        if (response.status == 202) return; // peer not connected yet
+        if (response.status == 202) return;
         if (!response.ok()) { notice(response.error, true); return; }
         if (idFrom(response.data, "status") != QStringLiteral("available")) return;
         try {
@@ -1329,8 +1303,6 @@ void MainWindow::fetchPeerKey() {
             crypto_->finishExchange(idFrom(response.data, "public_key_hex"),
                                    idFrom(response.data, "key_context").toUtf8(), expected,
                                    sessionEpoch_.toUtf8());
-            // The server only provides the peer key after BOTH public keys exist.
-            // Peer identity remains UNAUTHENTICATED without independent comparison.
             bothKeysReady_ = true;
             refreshKeyUi();
             appendMessage(QStringLiteral("Система"),
@@ -1428,7 +1400,6 @@ void MainWindow::renderMessage(const ChatLine& entry) {
             html += QStringLiteral("<br><span>%1</span>")
                         .arg(entry.body.toHtmlEscaped().replace(u'\n', QStringLiteral("<br>")));
     }
-    // Flat message layout: keep the original author, timestamp and content.
     chat_->append(QStringLiteral("<p><span style='color:%1'><b>%2</b></span> "
                                   "<span style='color:#a6c6da'>%3</span><br>%4</p>")
                       .arg(color, entry.who.toHtmlEscaped(), entry.timestamp.toHtmlEscaped(), html));
@@ -1449,7 +1420,7 @@ void MainWindow::saveAttachmentFromChat(const QUrl& url) {
         this, QStringLiteral("Сохранить вложение"),
         QDir::home().filePath(attachment.filename));
     if (destination.isEmpty()) return;
-    QSaveFile out(destination); // atomic replacement after confirmation in QFileDialog
+    QSaveFile out(destination);
     if (!out.open(QIODevice::WriteOnly)) {
         notice(QStringLiteral("Не удалось создать файл: ") + out.errorString(), true);
         return;
@@ -1533,7 +1504,7 @@ bool MainWindow::appendAttachmentMessage(const QString& who, const AttachmentPay
 void MainWindow::sendMessage() {
     if (!canSendSecurely() || sending_) return;
     if (!stagedAttachmentPath_.isEmpty()) {
-        sendSelectedFile(); // the current text becomes the attachment caption
+        sendSelectedFile();
         return;
     }
     const QString body = compose_->toPlainText();
@@ -1592,8 +1563,6 @@ void MainWindow::attachFile() {
         .arg(info.fileName(), QLocale().formattedDataSize(info.size(), 1, QLocale::DataSizeIecFormat)));
     selectedFileLabel_->setToolTip(stagedAttachmentPath_);
     selectedFileBar_->show();
-    // Keep text editable: it is sent together with the file in one encrypted
-    // packet when the user presses Send or Enter.
     compose_->setEnabled(true);
     notice(QStringLiteral("Файл прикреплён. Можно добавить подпись; отправка по Enter или «Отправить»."));
 }
@@ -1634,8 +1603,6 @@ void MainWindow::cancelOutboundTransfer() {
         sendProgressLabel_->setText(QStringLiteral("Отменяем подготовку…"));
         return;
     }
-    // The in-flight HTTP request may already have reached RabbitMQ. The
-    // server persists a tombstone and ACKs ONLY this packet's fragments.
     const QString cancelledRoom = roomId_;
     const QString cancelledId = outboundPacketId_;
     ++outboundGeneration_;
@@ -1673,8 +1640,6 @@ void MainWindow::cancelInboundTransfer() {
     }
     cancelReceiveButton_->setText(QStringLiteral("Возобновить получение"));
     receiveProgressLabel_->setText(QStringLiteral("Получение приостановлено — фрагменты сохраняются в SQLite"));
-    // Pausing only stops decryption. Encrypted fragments may still be staged
-    // durably and ACKed, so other messages cannot be blocked by RabbitMQ QoS.
 }
 
 void MainWindow::requestOutboundCancellation(const QString& room,
@@ -1705,8 +1670,6 @@ void MainWindow::requestOutboundCancellation(const QString& room,
 void MainWindow::handleCancelledPacket(const QString& packetId) {
     if (roomId_.isEmpty() || QUuid(packetId).isNull() || completed_.contains(packetId)) return;
     const bool visible = receivingPacketId_ == packetId;
-    // Keep the partial packet until the DB DELETE succeeds; never lose track
-    // of chunks that were previously acknowledged to RabbitMQ.
     QString error;
     if (!historyStore_.discardStagedPacket(roomId_, packetId, &error)) {
         notice(QStringLiteral("Не удалось удалить отменённый пакет: ") + error, true);
@@ -1925,9 +1888,6 @@ void MainWindow::sendNextFragment() {
               [this, version, generation](const ApiResponse& response) {
         if (version != roomVersion_ || generation != outboundGeneration_ || !sending_) return;
         const QString status = idFrom(response.data, "status");
-        // A timeout or temporary server failure does not mean the broker did
-        // not receive the fragment. Retry the SAME packet ID and index; the
-        // server already deduplicates publisher-confirm retries.
         const bool transient = response.status == 0 || response.status == 408 ||
             response.status == 429 || (response.status >= 500 && response.status < 600) ||
             (response.status == 202 && status.isEmpty());
@@ -1989,8 +1949,6 @@ void MainWindow::sendNextFragment() {
                 .arg(outboundIndex_ + 1).arg(outbound_.size()).arg(reason);
             outbound_.clear();
             outboundAttachment_ = {};
-            // Keep the failure visible even when the cancellation reply later
-            // overwrites the general status label.
             sendProgressLabel_->setText(message);
             sendProgressLabel_->show();
             notice(message, true);
@@ -2010,8 +1968,6 @@ void MainWindow::sendNextFragment() {
 }
 
 void MainWindow::pollFragments() {
-    // Pause is per packet. Other encrypted packets continue arriving.
-    // Pausing skips decryption only; each staged chunk is still ACKed.
     if (pollBusy_ || !canSendSecurely()) return;
     pollBusy_ = true;
     const quint64 version = roomVersion_;
@@ -2032,10 +1988,6 @@ void MainWindow::pollFragments() {
         qsizetype afterBytes = 0;
         for (auto it = packets_.cbegin(); it != packets_.cend(); ++it)
             afterBytes += it.value().bytes;
-        // Large encrypted files may take >1000 fragments. Fetch the next
-        // page promptly while reassembly is still in progress; idle chats
-        // keep the ordinary 1400-ms DH/session timer.
-        // Do not spin on duplicates or deliberately paused fragments.
         if (afterBytes > beforeBytes && !packets_.isEmpty()) {
             QTimer::singleShot(300, this, [this, version] {
                 if (roomVersion_ == version && !pollBusy_ && canSendSecurely())
@@ -2074,8 +2026,6 @@ void MainWindow::processAckQueue() {
         if (++ackQueue_.first().retries <= 3) {
             QTimer::singleShot(500, this, [this] { processAckQueue(); });
         } else {
-            // Do not silently abandon receipt ACKs; the stored part is durable
-            // but unacked AMQP deliveries would otherwise hit the QoS ceiling.
             if (ackQueue_.first().retries % 10 == 0)
                 notice(QStringLiteral("Ожидаем доступности ACK RabbitMQ: ") + response.error, true);
             QTimer::singleShot(3000, this, [this] { processAckQueue(); });
@@ -2123,12 +2073,9 @@ void MainWindow::receiveFragment(const QJsonObject& obj) {
     QString stagingError;
     if (!historyStore_.stageFragment(roomId_, StagedFragment{id, sender, index, total, chunk},
                                       &stagingError)) {
-        // Do not ACK an uncommitted fragment; the broker can redeliver it.
         notice(QStringLiteral("Не удалось сохранить фрагмент в SQLite: ") + stagingError, true);
         return;
     }
-    // SQLite has committed encrypted bytes, so a broker ACK cannot lose the
-    // part on a crash. The completed packet's HMAC is checked later.
     acknowledge(receipt);
     if (receivingPacketId_.isEmpty() && !receiveWatcher_) receivingPacketId_ = id;
     if (receivingPacketId_ == id && !receiveWatcher_ && !pausedPackets_.contains(id)) {
@@ -2250,16 +2197,12 @@ void MainWindow::tryStartReadyPacket() {
         } else {
             const auto it = packets_.constFind(packetId);
             if (it != packets_.cend()) {
-                // Fragments were individually committed to SQLite and ACKed.
-                // Now authenticate the complete packet and save its message.
                 const bool stored = result.opened.isAttachment
                     ? appendAttachmentMessage(QStringLiteral("Собеседник"),
                                               result.opened.attachment, false, packetId)
                     : appendMessage(QStringLiteral("Собеседник"), result.opened.text,
                                     false, packetId);
                 if (!stored) {
-                    // No ACK on failed SQLite persistence; pause instead of
-                    // decrypting this same 50-MiB packet in an endless loop.
                     pausedPackets_.insert(packetId);
                     receivingPacketId_ = packetId;
                     cancelReceiveButton_->setText(QStringLiteral("Возобновить получение"));
@@ -2350,4 +2293,4 @@ void MainWindow::discardUndecryptable() {
                .arg(discardCount));
 }
 
-} // namespace hyro::client
+}

@@ -11,9 +11,6 @@
 namespace hyro::client {
 
 ApiClient::ApiClient(QObject* parent) : QObject(parent), manager_(this) {
-    // Never send credentials over cleartext HTTP to arbitrary remote addresses.
-    // The only remote endpoint supported by this training client is a numeric
-    // Tailscale IPv4 address. The VPN must be connected before use.
     const QString configured = qEnvironmentVariable("HYRO_SERVER_URL").trimmed();
     if (configured.isEmpty()) return;
 
@@ -61,11 +58,8 @@ void ApiClient::request(const QByteArray& method, const QString& path,
         return;
     }
     QNetworkRequest request(QUrl(baseUrl_ + path));
-    // No redirects: never forward the bearer token to another origin.
     request.setAttribute(QNetworkRequest::RedirectPolicyAttribute,
                          static_cast<int>(QNetworkRequest::ManualRedirectPolicy));
-    // A full ciphertext fragment can be slow over a relayed VPN connection.
-    // Qt transfer timeout measures inactivity, not total request duration.
     const bool fragmentTransfer = path.endsWith(QStringLiteral("/fragments"));
     request.setTransferTimeout(fragmentTransfer ? 60000 : 12000);
     request.setRawHeader("Accept", "application/json");
@@ -84,8 +78,6 @@ void ApiClient::request(const QByteArray& method, const QString& path,
                      [reply, callback = std::move(callback)]() mutable {
         ApiResponse result;
         result.status = reply->attribute(QNetworkRequest::HttpStatusCodeAttribute).toInt();
-        // A reply may have received HTTP headers but then lost its body.
-        // Never treat a failed transport with a 2xx header as a successful ACK.
         if (result.ok() && reply->error() != QNetworkReply::NoError)
             result.status = 0;
         const QByteArray raw = reply->readAll();
@@ -101,4 +93,4 @@ void ApiClient::request(const QByteArray& method, const QString& path,
     });
 }
 
-} // namespace hyro::client
+}

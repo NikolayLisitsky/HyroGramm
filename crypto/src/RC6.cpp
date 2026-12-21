@@ -13,7 +13,6 @@ namespace {
 constexpr std::uint32_t P32 = 0xB7E15163u;
 constexpr std::uint32_t Q32 = 0x9E3779B9u;
 
-// The RC6 specification defines key and block words in little-endian order.
 std::uint32_t load_le32(INFO_SPAN input, std::size_t offset) {
     return static_cast<std::uint32_t>(input[offset])
          | (static_cast<std::uint32_t>(input[offset + 1]) << 8)

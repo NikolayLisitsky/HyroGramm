@@ -11,8 +11,6 @@
 
 namespace hyro::server {
 
-// The ciphertext is an opaque fragment of a SecureMessage packet; the server
-// never has the session key and cannot read or validate its HMAC.
 struct FragmentInput {
     QString packetId;
     QString epoch;
@@ -62,4 +60,4 @@ inline QByteArray makeFragmentEnvelope(const FragmentInput& fragment, qint64 sen
     return QJsonDocument(o).toJson(QJsonDocument::Compact);
 }
 
-} // namespace hyro::server
+}

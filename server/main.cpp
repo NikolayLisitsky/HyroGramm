@@ -54,7 +54,6 @@ QHttpServerResponse errorResponse(const QString& message, Status code) {
     return QHttpServerResponse(QJsonObject{{QStringLiteral("error"), message}}, code);
 }
 
-// A small request cap protects the tutorial server from oversized JSON requests.
 bool parseCredentials(const QHttpServerRequest& request, QString* login, QString* password) {
     const QByteArray bytes = request.body();
     if (bytes.size() > 8192 || bytes.isEmpty()) return false;
@@ -180,8 +179,6 @@ int main(int argc, char* argv[]) {
     });
     sessionCleanup.start(5000);
 #ifdef HYROGRAMM_ENABLE_RABBITMQ
-    // Packet cancellation survives server restarts. The cancel record includes
-    // a recipient scoped to the authenticated sender's *other* room member.
     QSqlQuery cancelSchema(db);
     if (!cancelSchema.exec(QStringLiteral(
             "CREATE TABLE IF NOT EXISTS cancelled_fragments("
@@ -204,8 +201,6 @@ int main(int argc, char* argv[]) {
         config.port = environmentOr("HYRO_AMQP_PORT", "5672").toUShort();
         config.vhost = environmentOr("HYRO_AMQP_VHOST", "/");
         broker = std::make_unique<hyro::server::RabbitRelay>(config);
-        // Restore tombstones before opening the AMQP connection. Otherwise
-        // old cancelled fragments would be offered again after a restart.
         QSqlQuery cancelled(db);
         if (!cancelled.exec(QStringLiteral(
                 "SELECT room_id, recipient_id, packet_id FROM cancelled_fragments"))) {
@@ -222,7 +217,6 @@ int main(int argc, char* argv[]) {
     }
 #endif
 
-    // Always spend the same PBKDF2 verification on an unknown login to reduce account enumeration via timing.
     const QByteArray dummyHash = hyro::server::makePasswordHash(QStringLiteral("dummy-password-for-timing"));
     QHttpServer http;
     hyro::server::RequestLimiter authLimiter;
@@ -311,7 +305,6 @@ int main(int argc, char* argv[]) {
         return QHttpServerResponse(QJsonObject{{"status", "logged_out"}});
     });
 
-    // Stage 6: users are searchable only with a valid bearer token.
     http.route("/api/users/search", QHttpServerRequest::Method::Get,
                [&store, &contacts](const QHttpServerRequest& request) -> QHttpServerResponse {
         Account me;
@@ -403,8 +396,6 @@ int main(int argc, char* argv[]) {
         return QHttpServerResponse(QJsonObject{{"contacts", list}});
     });
 
-    // Event IDs are monotonically increasing and are scoped to the authenticated
-    // participant. Every event carries the IDs of the existing rooms of this pair.
     http.route("/api/contacts/events", QHttpServerRequest::Method::Get,
                [&store, &contacts](const QHttpServerRequest& request) -> QHttpServerResponse {
         Account me;
@@ -445,23 +436,15 @@ int main(int argc, char* argv[]) {
             db.rollback();
             return errorResponse("Database operation failed", Status::InternalServerError);
         }
-        // Never mark the rooms closed: each client's encrypted SQLite history
-        // remains, and these same room IDs can be joined after re-acceptance.
-        // The authorization gate rejects DH, send, receive, and ACK requests
-        // for BOTH participants until their contact is accepted again.
         for (qint64 roomId : affected) {
             roomSessions.forget(roomId);
 #ifdef HYROGRAMM_ENABLE_RABBITMQ
-            // Drop undelivered ciphertext and AMQP consumers, not SQLite history.
             if (broker) broker->dropRoom(roomId, me.id, otherId);
 #endif
         }
         return QHttpServerResponse(QJsonObject{{"status", "removed"}});
     });
 
-    // Stage 7: authenticated room metadata and temporary DH public-key relay.
-    // This API does NOT authenticate DH key ownership. Clients must later check
-    // an independently verified identity key/signature or out-of-band fingerprints.
     http.route("/api/rooms", QHttpServerRequest::Method::Post,
                [&store, &rooms](const QHttpServerRequest& request) -> QHttpServerResponse {
         Account me;
@@ -538,8 +521,6 @@ int main(int argc, char* argv[]) {
             {"session", roomSessions.status(room, me.id, bearerDigest(request))}});
     });
 
-    // Read-only DH epoch/status endpoint. A remaining participant sees epoch
-    // change after the other leaves, logs out, or replaces its login session.
     http.route("/api/rooms/<arg>/session", QHttpServerRequest::Method::Get,
                [authorizedRoom, roomError, &store, &roomSessions](const QString& idText,
                                              const QHttpServerRequest& request) -> QHttpServerResponse {
@@ -562,9 +543,6 @@ int main(int argc, char* argv[]) {
         if (!authenticated(request, store, &me)) return roomError(Status::Unauthorized);
         if (roomSessions.leave(room, me.id, bearerDigest(request)) != RoomSessionResult::Done)
             return errorResponse("Not joined", Status::Conflict);
-        // Do not purge pending ciphertext on leave. It may belong to an older
-        // DH epoch; clients with an archived decryption key can retrieve it.
-        // Explicit room close or contact deletion purges their queues.
         return QHttpServerResponse(QJsonObject{{"status", "left"}});
     });
 
@@ -626,8 +604,6 @@ int main(int argc, char* argv[]) {
     });
 
 #ifdef HYROGRAMM_ENABLE_RABBITMQ
-    // Stage 8: the broker transports opaque ciphertext fragments only.
-    // The sender advances only after a broker publisher-confirm for each fragment.
     http.route("/api/rooms/<arg>/fragments", QHttpServerRequest::Method::Post,
                [authorizedRoom, roomError, &store, &roomSessions, &broker](
                    const QString& idText, const QHttpServerRequest& request) -> QHttpServerResponse {
@@ -663,8 +639,6 @@ int main(int argc, char* argv[]) {
                                  fragment.index, serialized))
                 return errorResponse("Could not queue fragment", Status::ServiceUnavailable);
         }
-        // Sender must retry the SAME packet/index until a real broker ACK.
-        // The server deduplicates these retries while a confirm is pending.
         return QHttpServerResponse(QJsonObject{{"status", "broker_confirm_pending"},
             {"packet_id", fragment.packetId}, {"index", fragment.index}}, Status::Accepted);
     });
@@ -700,8 +674,6 @@ int main(int argc, char* argv[]) {
                                                {"packet_id", packetId}});
     });
 
-    // The recipient may reject one incomplete packet without clearing the
-    // shared room inbox. The peer sender is notified on the next HTTP POST.
     http.route("/api/rooms/<arg>/fragments/<arg>/reject", QHttpServerRequest::Method::Post,
                [authorizedRoom, roomError, &store, &roomSessions, &db, &broker](
                    const QString& idText, const QString& packetText,

@@ -20,7 +20,6 @@ constexpr U128 xor_128(U128 a, U128 b) noexcept {
     return {a.hi ^ b.hi, a.lo ^ b.lo};
 }
 
-// Rotate a 128-bit pair in big-endian bit order. Avoid shifting by 64.
 constexpr U128 rotl_128(U128 v, unsigned n) noexcept {
     n %= 128;
     if (n == 0) return v;
@@ -73,7 +72,6 @@ constexpr u8 rotl8(u8 value, unsigned n) noexcept {
                            (static_cast<unsigned>(value) >> (8 - n)));
 }
 
-// RFC 3713, 2.4.1: substitution SBOX1..4 followed by P diffusion.
 u64 camellia_f(u64 input, u64 subkey) noexcept {
     const u64 x = input ^ subkey;
     const u8 a = static_cast<u8>(x >> 56);
@@ -109,7 +107,6 @@ u64 camellia_f(u64 input, u64 subkey) noexcept {
            (u64{y7} << 8)  | u64{y8};
 }
 
-// RFC 3713, 2.4.2: complementary FL and FLINV functions.
 u64 camellia_fl(u64 x, u64 k) noexcept {
     u32 x1 = static_cast<u32>(x >> 32);
     u32 x2 = static_cast<u32>(x);
@@ -153,7 +150,6 @@ void Camellia::set_key(INFO_SPAN key) {
         kr = {read64(key, 16), read64(key, 24)};
     }
 
-    // KA and KB are the intermediate 128-bit keys of RFC 3713 section 2.2.
     U128 d = xor_128(kl, kr);
     d.lo ^= camellia_f(d.hi, SIGMA1);
     d.hi ^= camellia_f(d.lo, SIGMA2);
@@ -167,7 +163,6 @@ void Camellia::set_key(INFO_SPAN key) {
     d.hi ^= camellia_f(d.lo, SIGMA6);
     const U128 kb = d;
 
-    // RFC 3713 key schedule tables, using 0-based array positions.
     const auto H = [](U128 v, unsigned shift) { return rotl_128(v, shift).hi; };
     const auto L = [](U128 v, unsigned shift) { return rotl_128(v, shift).lo; };
 
@@ -208,7 +203,6 @@ void Camellia::set_key(INFO_SPAN key) {
         k[22]= H(kl,111);k[23]= L(kl,111);
         kw[2]= H(kb,111);kw[3]= L(kb,111);
     }
-    // Commit the complete schedule only after the key has been validated.
     whitening_keys_ = kw;
     round_keys_ = k;
     fl_keys_ = ke;
@@ -237,7 +231,6 @@ INFO Camellia::crypt(INFO_SPAN block, bool decryption) const {
                 d2 = camellia_flinv(d2, fl_keys_[2 * stage + 1]);
             }
         }
-        // Output halves are swapped (C = D2 || D1).
         d2 ^= whitening_keys_[2];
         d1 ^= whitening_keys_[3];
         INFO result(16);
@@ -246,7 +239,6 @@ INFO Camellia::crypt(INFO_SPAN block, bool decryption) const {
         return result;
     }
 
-    // Undo final swap / output whitening, then all rounds in reverse order.
     d2 = read64(block, 0) ^ whitening_keys_[2];
     d1 = read64(block, 8) ^ whitening_keys_[3];
     for (std::size_t i = rounds_; i-- > 0;) {

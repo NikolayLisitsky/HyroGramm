@@ -18,8 +18,6 @@ enum class ContactRequestResult {
 
 enum class ContactActionResult { Done, NotFound, Failed };
 
-// Uses the same single-threaded PostgreSQL connection as AuthStore.
-// A canonical pair in the database prevents cross-requests and duplicate contacts.
 class ContactStore {
 public:
     explicit ContactStore(QSqlDatabase connection);
@@ -40,4 +38,4 @@ private:
     QSqlDatabase db_;
 };
 
-} // namespace hyro::server
+}

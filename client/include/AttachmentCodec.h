@@ -5,14 +5,11 @@
 
 namespace hyro::client {
 
-// Authenticated file payload (encrypted as one SecureMessage packet).
-// The header is deliberately binary and invalid UTF-8 so legacy plaintext
-// chat messages cannot be misinterpreted as attachments.
 struct AttachmentPayload {
     QString filename;
     QString mimeType;
     QByteArray content;
-    QString caption; // optional text sent atomically with this attachment
+    QString caption;
 };
 
 class AttachmentCodec final {
@@ -27,4 +24,4 @@ public:
     [[nodiscard]] static AttachmentPayload decode(const QByteArray& encoded);
 };
 
-} // namespace hyro::client
+}

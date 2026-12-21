@@ -43,7 +43,7 @@ ContactActionResult changeRequest(QSqlDatabase& db, qint64 userId, qint64 reques
     return q.next() ? ContactActionResult::Done : ContactActionResult::NotFound;
 }
 
-} // namespace
+}
 
 ContactStore::ContactStore(QSqlDatabase connection) : db_(std::move(connection)) {}
 
@@ -284,4 +284,4 @@ bool ContactStore::listEvents(qint64 userId, qint64 afterId, QJsonArray* events)
     return true;
 }
 
-} // namespace hyro::server
+}

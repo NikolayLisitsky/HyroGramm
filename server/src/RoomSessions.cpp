@@ -22,9 +22,6 @@ RoomSessionResult RoomSessions::join(const RoomInfo& room, qint64 userId,
     State& state = states_[room.id];
     QByteArray& joined = userId == room.creatorId ? state.creatorDigest : state.peerDigest;
     if (joined != tokenDigest) {
-        // Reset only when an existing participant switches device/session.
-        // A participant joining for the first time must not erase the
-        // other participant's already published DH public key.
         if (!joined.isEmpty()) {
             resetKeys(state.creatorKey, state.peerKey);
             state.epoch = QUuid::createUuid().toString(QUuid::WithoutBraces);
@@ -136,4 +133,4 @@ void RoomSessions::forgetToken(const QByteArray& tokenDigest) {
     }
 }
 
-} // namespace hyro::server
+}

@@ -18,8 +18,6 @@ namespace {
 
 using boost::multiprecision::cpp_int;
 
-// RFC 7919, Appendix A.2: ffdhe3072. This is the standard group prime,
-// not a randomly generated prime unique to this application.
 constexpr std::string_view p_hex =
     "FFFFFFFFFFFFFFFFADF85458A2BB4A9AAFDC5620273D3CF1D8B9C583CE2D3695"
     "A9E13641146433FBCC939DCE249B3EF97D2FE363630C75D8F681B202AEC4617A"
@@ -87,8 +85,6 @@ cpp_int private_scalar(std::span<const std::uint8_t> secret) {
 
 bool valid_public_scalar(const cpp_int& y) {
     if (y < 2 || y > prime() - 2) return false;
-    // Verify membership in the prime-order subgroup, rejecting malicious
-    // low-order elements and invalid public values.
     return boost::multiprecision::powm(y, subgroup_order(), prime()) == 1;
 }
 
@@ -96,13 +92,13 @@ void append_label(Bytes& out, std::string_view label) {
     out.insert(out.end(), label.begin(), label.end());
 }
 
-} // namespace
+}
 
 DhKeyPair DiffieHellman::generate_key_pair() {
     DhKeyPair pair;
     pair.private_key.resize(private_key_size);
     secure_random_bytes(pair.private_key);
-    pair.private_key.front() |= 0x80; // Require a 320-bit exponent.
+    pair.private_key.front() |= 0x80;
     pair.public_key = compute_public_key(pair.private_key);
     return pair;
 }

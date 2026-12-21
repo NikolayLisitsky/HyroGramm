@@ -79,7 +79,6 @@ Bytes derive(std::span<const std::uint8_t> secret,
 
 Bytes create_mac_input(std::span<const std::uint8_t> body,
                        std::span<const std::uint8_t> aad) {
-    // Fixed-length fields + authenticated ciphertext; AAD is length-delimited.
     Bytes result;
     result.reserve(body.size() + 8 + aad.size());
     result.insert(result.end(), body.begin(), body.end());
@@ -145,7 +144,6 @@ Bytes SecureMessage::seal(std::span<const std::uint8_t> plaintext,
     if (options.mode != encryptionMethods::ECB) {
         iv = secure_random(16);
         if (options.mode == encryptionMethods::CTR) {
-            // 96-bit per-packet random prefix, 32-bit counter starts at zero.
             std::fill(iv.end() - 4, iv.end(), 0);
         }
         if (options.mode == encryptionMethods::Random_Delta &&
@@ -234,7 +232,6 @@ OpenedMessage SecureMessage::open(std::span<const std::uint8_t> packet,
     const auto expected_tag = hmac_sha256(mac_key, mac_input);
     const auto tag = packet.last(tag_size);
     if (!ct_equal(expected_tag, tag)) {
-        // Always reject before decrypting; prevents padding-oracle behaviour.
         throw std::runtime_error("Authentication failed: invalid HMAC or associated data");
     }
 

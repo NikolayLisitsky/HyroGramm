@@ -64,8 +64,6 @@ private:
         QString attachmentMime;
     };
 
-    // Previous DH generations remain available in this process so delayed
-    // ciphertext can be verified against the original session key.
     struct PreviousKey {
         QString epoch;
         QSharedPointer<ChatCrypto> crypto;
@@ -145,12 +143,8 @@ private:
     LocalHistoryStore historyStore_;
     QSet<QString> historyLoaded_;
     QSharedPointer<ChatCrypto> crypto_ = QSharedPointer<ChatCrypto>::create();
-    // A room remains joined while it is hidden. Keep its DH key in memory so
-    // the peer can send even when this room is not the current view.
     QHash<QString, QSharedPointer<ChatCrypto>> roomCrypto_;
     QHash<QString, QString> roomEpoch_;
-    // DH keys can be used after both participants publish in the current epoch.
-    // No manual peer authentication is asserted.
     bool bothKeysReady_ = false;
     QHash<QString, QList<PreviousKey>> previousRoomKeys_;
     QHash<QString, QSet<QString>> undecryptablePackets_;
@@ -240,4 +234,4 @@ private:
     bool ackBusy_ = false;
 };
 
-} // namespace hyro::client
+}

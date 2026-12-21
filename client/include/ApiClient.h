@@ -39,4 +39,4 @@ private:
     QByteArray token_;
 };
 
-} // namespace hyro::client
+}

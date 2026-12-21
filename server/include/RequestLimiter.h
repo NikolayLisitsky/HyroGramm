@@ -6,9 +6,6 @@
 
 namespace hyro::server {
 
-// In-memory, per-source fixed-window throttle for sensitive authentication
-// routes. Restart clears counters. For production use a reverse proxy and
-// distributed/edge rate limiting too; no trusted X-Forwarded-For is used.
 class RequestLimiter final {
 public:
     bool admit(const QString& scope, const QString& source, qint64 nowMs,
@@ -39,4 +36,4 @@ private:
     QHash<QString, Window> windows_;
 };
 
-} // namespace hyro::server
+}

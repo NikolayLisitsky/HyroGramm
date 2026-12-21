@@ -61,10 +61,6 @@ QByteArray AttachmentCodec::encode(const AttachmentPayload& file) {
         caption.size() > maxCaptionBytes ||
         QString::fromUtf8(caption).toUtf8() != caption)
         throw std::invalid_argument("Invalid filename, MIME, caption, or oversized attachment");
-
-    // V1 is retained for attachments without captions, so existing packets and
-    // histories remain readable. V2 puts the optional caption into the same
-    // authenticated plaintext as the file, so one HMAC covers both.
     const bool withCaption = !caption.isEmpty();
     QByteArray result;
     result.reserve((withCaption ? signatureV2().size() + 12 : signatureV1().size() + 8) +

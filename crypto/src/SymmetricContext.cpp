@@ -150,7 +150,6 @@ private:
     template <typename Work>
     void apply_blocks(std::size_t count, Work&& work) const {
         if (!progress_) { parallel_for_blocks(count, work); return; }
-        // The coordinating thread alone calls the progress callback after workers join.
         constexpr std::size_t batch = 16384;
         for (std::size_t begin = 0; begin < count; begin += batch) {
             checkpoint(begin, count);

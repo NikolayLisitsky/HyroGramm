@@ -8,7 +8,7 @@
 
 namespace hyro::client {
 namespace {
-constexpr qsizetype chunkBytes = 48 * 1024; // base64 envelope fits RabbitMQ's 70-KiB cap
+constexpr qsizetype chunkBytes = 48 * 1024;
 constexpr qsizetype maxTextBytes = 128 * 1024;
 
 crypto::Bytes bytes(const QByteArray& input) {
@@ -95,8 +95,6 @@ void ChatCrypto::finishExchange(const QString& peerHex, const QByteArray& keyCon
         throw std::runtime_error("Invalid DH public key subgroup");
     if (!epoch.isEmpty() && (epoch.size() > 64 || epoch.contains('|') || epoch.contains('\0')))
         throw std::runtime_error("Invalid DH session epoch");
-    // Stage 13.3: a new server epoch produces a different encryption key,
-    // even if the same DH key material was accidentally replayed.
     const QByteArray binding = epoch.isEmpty() ? keyContext : keyContext + "|epoch=" + epoch;
     auto derived = crypto::DiffieHellman::derive_session_key(
         dh_.private_key, dh_.public_key, peer, bytes(binding), 32);
@@ -104,10 +102,6 @@ void ChatCrypto::finishExchange(const QString& peerHex, const QByteArray& keyCon
     sessionKey_ = std::move(derived);
     context_ = binding;
 
-    // Both peers compute the same authentication code: fixed-size DH public
-    // keys are sorted, then hashed along with the authenticated room context
-    // and server epoch. An attacker substituting DH keys produces a different
-    // code on the two endpoints unless users neglect independent comparison.
     QByteArray sasInput("HyroGramm-DH-SAS-v1|");
     sasInput += QByteArray::number(binding.size()) + '|';
     sasInput += binding;
@@ -234,4 +228,4 @@ QByteArray ChatCrypto::decodeBase64Canonical(const QString& value, qsizetype max
     return data;
 }
 
-} // namespace hyro::client
+}

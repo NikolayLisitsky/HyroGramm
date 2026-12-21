@@ -105,4 +105,4 @@ bool AuthStore::deleteExpiredSessions(QList<QByteArray>* removed) {
     return true;
 }
 
-} // namespace hyro::server
+}

@@ -92,7 +92,7 @@ bool parseMessage(const QByteArray& plaintext, const QString& roomId,
     }
     return true;
 }
-} // namespace
+}
 
 LocalHistoryStore::~LocalHistoryStore() { close(); }
 
@@ -117,8 +117,7 @@ QByteArray LocalHistoryStore::encrypt(const QByteArray& plaintext) const {
     if (!isOpen() || plaintext.isEmpty() || plaintext.size() > kMaxBody) return {};
     try {
         const QByteArray aad(kLocalDomain);
-        return toQt(crypto::SecureMessage::seal(view(plaintext), key_,
-                                                 kLocalOptions, view(aad)));
+        return toQt(crypto::SecureMessage::seal(view(plaintext), key_, kLocalOptions, view(aad)));
     } catch (const std::exception&) {
         return {};
     }
@@ -294,8 +293,7 @@ bool LocalHistoryStore::save(const StoredMessage& message, bool* inserted, QStri
             return true;
         }
     }
-    // Only acknowledge duplicate transport packets if their local content is
-    // identical to the already authenticated and stored record.
+    
     QSqlQuery existing(database_);
     if (!existing.prepare(QStringLiteral("SELECT payload FROM messages WHERE room_id=:room AND message_id=:id")))
         return fail(error, existing.lastError().text());
@@ -472,7 +470,6 @@ bool LocalHistoryStore::stageFragment(const QString& roomId, const StagedFragmen
     if (!query.exec()) return fail(error, query.lastError().text());
     if (query.numRowsAffected() == 1) return true;
 
-    // An existing part must be an exact match (packet/index replay protection).
     QSqlQuery old(database_);
     if (!old.prepare(QStringLiteral(
             "SELECT sender_id, fragment_total, payload FROM pending_fragments "
@@ -566,4 +563,4 @@ bool LocalHistoryStore::discardStagedRoom(const QString& roomId, QString* error)
     return query.exec() ? true : fail(error, query.lastError().text());
 }
 
-} // namespace hyro::client
+}

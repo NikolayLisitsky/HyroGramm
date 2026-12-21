@@ -16,7 +16,6 @@ struct RoomOptions {
     QString padding;
 };
 
-// Only the explicitly supported wire names are accepted.
 inline bool validRoomOptions(const RoomOptions& o) {
     static const QStringList ciphers{QStringLiteral("Camellia"), QStringLiteral("RC6")};
     static const QStringList modes{QStringLiteral("ECB"), QStringLiteral("CBC"),
@@ -28,9 +27,6 @@ inline bool validRoomOptions(const RoomOptions& o) {
     return ciphers.contains(o.cipher) && modes.contains(o.mode) && paddings.contains(o.padding);
 }
 
-// The same canonical context must be used by both clients when calling
-// DiffieHellman::derive_session_key. Identifiers, cipher, mode and padding
-// must be taken from trusted, authenticated room metadata.
 inline QByteArray roomKeyContext(qint64 roomId, qint64 aliceId, qint64 bobId,
                                  const RoomOptions& o) {
     if (roomId <= 0 || aliceId <= 0 || bobId <= 0 || aliceId == bobId || !validRoomOptions(o))
@@ -67,4 +63,4 @@ inline bool decodeDhPublicKeyHex(const QByteArray& encoded, QByteArray* decoded)
     return decoded->size() == 384;
 }
 
-} // namespace hyro::server
+}

@@ -16,14 +16,12 @@ struct Account {
 enum class IssueSessionResult { Issued, AlreadyActive, Failed };
 enum class CreateAccountResult { Created, AlreadyExists, Failed };
 
-// One connection owned by the server event-loop thread.
 class AuthStore {
 public:
     explicit AuthStore(QSqlDatabase connection);
 
     bool applySchema(const QString& filename);
-    CreateAccountResult createAccount(const QString& login, const QByteArray& passwordHash,
-                                      Account* created = nullptr);
+    CreateAccountResult createAccount(const QString& login, const QByteArray& passwordHash, Account* created = nullptr);
     bool findAccount(const QString& login, Account* result);
     IssueSessionResult issueSession(qint64 userId, const QByteArray& tokenDigest);
     bool accountForSession(const QByteArray& tokenDigest, Account* account, bool renewLease = false);
@@ -36,4 +34,4 @@ private:
     QSqlDatabase db_;
 };
 
-} // namespace hyro::server
+}

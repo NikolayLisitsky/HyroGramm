@@ -26,11 +26,6 @@ struct OpenedMessage {
     MessageOptions options;
 };
 
-// Versioned, authenticated binary packet for a single text message or file fragment.
-// Encrypt-then-MAC: HMAC-SHA256 authenticates the entire header, ciphertext and
-// caller-supplied associated_data before decryption or padding inspection.
-// Different per-packet encryption/MAC keys come from HKDF(session_key, random salt).
-// The session key MUST come from an authenticated key agreement for real deployment.
 class SecureMessage {
 public:
     static constexpr std::size_t header_size = 57;
@@ -48,4 +43,4 @@ public:
                                             BlockProgress progress = {});
 };
 
-} // namespace hyro::crypto
+}

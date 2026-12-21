@@ -1,7 +1,5 @@
 #pragma once
 
-// The broker is a server-only dependency. Clients only use authenticated HTTP.
-// AMQP-CPP is network-agnostic: QTcpSocket provides the I/O and event loop.
 
 #ifndef NOMINMAX
 #define NOMINMAX
@@ -40,10 +38,6 @@ public:
     bool ready() const;
     QString statusText() const;
 
-    // Publishing only declares the durable inbox. It MUST NOT start a consumer:
-    // ciphertext should remain queued at RabbitMQ while its recipient is absent.
-    // Fetching subscribes and makes deliveries visible in pending().
-    // Both operations are asynchronous; callers retry until this returns true.
     bool ensureInbox(qint64 roomId, qint64 recipientId, bool subscribe = true);
     enum class PublishState { Unknown, Pending, Confirmed, Cancelled };
     PublishState publicationState(qint64 roomId, qint64 recipientId,
@@ -93,7 +87,6 @@ private:
     QSet<QString> subscribing_;
     QSet<QString> subscribed_;
     QHash<QString, PublishState> publicationStates_;
-    // Tombstones persist in PostgreSQL and are reloaded when server starts.
     QHash<QString, QSet<QString>> cancelledPackets_;
     QHash<uint64_t, QString> unconfirmedPublications_;
     QQueue<QString> recentConfirmations_;
@@ -103,4 +96,4 @@ private:
     bool reconnectScheduled_ = false;
 };
 
-} // namespace hyro::server
+}

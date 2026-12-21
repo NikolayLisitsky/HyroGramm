@@ -38,4 +38,4 @@ private:
 
 QJsonObject roomInfoJson(const RoomInfo& room);
 
-} // namespace hyro::server
+}

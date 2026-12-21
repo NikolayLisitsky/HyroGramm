@@ -100,4 +100,4 @@ QByteArray sessionTokenDigest(const QByteArray& hexToken) {
     return QByteArray(reinterpret_cast<const char*>(digest.data()), qsizetype(digest.size()));
 }
 
-} // namespace hyro::server
+}
